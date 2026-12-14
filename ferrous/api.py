@@ -233,8 +233,10 @@ def create_app(settings=None,store=None):
         raw_ann=await db.command('HGETALL',db.key('announcements'))
         announcements=[{'id':k,**obj(v)} for k,v in mapping(raw_ann).items()]
         announcements=[a for a in announcements if a['enabled'] and a['starts_at']<=now<a['ends_at']]
-        announcements.sort(key=lambda a:(-a['priority'],-a['starts_at'],a['id']))
         v=lambda s:tuple(map(int,s.split('.')))
+        version=v(app_version)
+        announcements=[a for a in announcements if v(a.get('minimum_app_version','1.21.0'))<=version and (not a.get('maximum_app_version') or version<=v(a['maximum_app_version']))]
+        announcements.sort(key=lambda a:(-a['priority'],-a['starts_at'],a['id']))
         return {'server_time':now,'config':config,'update_required':v(app_version)<v(config.minimum_version),'update_available':v(app_version)<v(config.latest_version),'announcements':announcements[:20]}
 
     @app.get(PREFIX+'/admin/overview',dependencies=[Depends(read)])

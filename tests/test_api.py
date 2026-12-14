@@ -146,3 +146,15 @@ def test_admin_auth_diagnostics_no_secret_leak(caplog):
     with TestClient(create_app(replace(SET,read_key=' '+SET.read_key),f)) as invalid:
         assert invalid.get(path,headers=hdr(SET.read_key)).status_code==403
     assert 'result=invalid_configuration' in caplog.text
+
+
+def test_rich_campaign_metadata_validation():
+    from ferrous.models import Announcement
+    from pydantic import ValidationError
+    import pytest
+    base=dict(title='New',body='Artwork',starts_at=1,ends_at=60)
+    campaign=Announcement(**base,image_url='https://i.scdn.co/image/example',action_label='Listen',placement='home',minimum_app_version='1.23.0')
+    assert campaign.placement=='home'
+    assert campaign.action_label=='Listen'
+    with pytest.raises(ValidationError): Announcement(**base,image_url='https://example.org/image.png')
+    with pytest.raises(ValidationError): Announcement(**base,minimum_app_version='2.0.0',maximum_app_version='1.0.0')

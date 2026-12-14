@@ -67,10 +67,22 @@ class Announcement(Model):
     priority: int=Field(default=0,ge=0,le=100)
     enabled: bool=True
     action_url: HttpUrl|None=None
+    image_url: HttpUrl|None=None
+    action_label: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=40)]='Learn more'
+    placement: Literal['startup','home','both']='both'
+    minimum_app_version: Version='1.21.0'
+    maximum_app_version: Version|None=None
     @model_validator(mode='after')
     def valid(self):
         if self.ends_at<=self.starts_at or self.ends_at-self.starts_at>366*86400: raise ValueError('Invalid announcement window')
         if self.action_url and (self.action_url.scheme!='https' or self.action_url.username or self.action_url.password): raise ValueError('HTTPS action URL required')
+        if self.image_url:
+            u=self.image_url
+            host=u.host or ''
+            if u.scheme!='https' or u.username or u.password or u.port not in (None,443) or not (host=='i.scdn.co' or host.endswith('.public.blob.vercel-storage.com')):
+                raise ValueError('Use approved HTTPS campaign artwork hosting')
+        if self.maximum_app_version and tuple(map(int,self.minimum_app_version.split('.')))>tuple(map(int,self.maximum_app_version.split('.'))):
+            raise ValueError('Invalid campaign version range')
         return self
 
 class RemoteConfig(Model):
