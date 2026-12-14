@@ -49,6 +49,7 @@ def create_app(settings=None,store=None):
     @app.middleware('http')
     async def security(request,call_next):
         request_id=uuid4().hex
+        request.state.request_id=request_id
         t=time.monotonic()
         try:
             if request.method in ('POST','PUT','PATCH'):
@@ -109,14 +110,42 @@ def create_app(settings=None,store=None):
         return uid,hashed,obj(raw)
 
     def admin(scope):
-        async def check(auth:HTTPAuthorizationCredentials|None=Depends(bearer)):
-            token=credentials(auth)
-            key={'read':settings.read_key,'live':settings.live_key,'write':settings.write_key}[scope]
-            if len(key)<32 or not hmac.compare_digest(token,key): raise HTTPException(403,'Admin scope required')
+        async def check(request:Request,auth:HTTPAuthorizationCredentials|None=Depends(bearer)):
+            def record(reason):
+                # Fixed labels only; never log headers, values, lengths or hashes.
+                log.info('admin_auth id=%s scope=%s result=%s',
+                         request.state.request_id,scope,reason)
+            if not auth:
+                record('missing_bearer')
+                raise HTTPException(401,'Bearer credential required',headers={'WWW-Authenticate':'Bearer'})
+            token=auth.credentials
+            key=settings.admin_key(scope)
+            if not settings.valid_admin_key(key):
+                record('invalid_configuration')
+                raise HTTPException(403,'Admin scope required')
+            if not settings.valid_admin_key(token):
+                record('invalid_credential_format')
+                raise HTTPException(403,'Admin scope required')
+            if not hmac.compare_digest(token.encode('ascii'),key.encode('ascii')):
+                record('credential_mismatch')
+                raise HTTPException(403,'Admin scope required')
             await limit('admin:'+scope,120)
+            record('verified')
             return scope
         return check
     read=admin('read'); live=admin('live'); write=admin('write')
+
+    # Non-mutating, scope-specific probes use exactly the same authorization
+    # dependencies and rate limits as protected operations.
+    @app.get(PREFIX+'/admin/auth/read',include_in_schema=False)
+    async def verify_read(scope=Depends(read)): return {'scope':scope,'authenticated':True}
+
+    @app.get(PREFIX+'/admin/auth/live',include_in_schema=False)
+    async def verify_live(scope=Depends(live)): return {'scope':scope,'authenticated':True}
+
+    @app.get(PREFIX+'/admin/auth/write',include_in_schema=False)
+    async def verify_write(scope=Depends(write)): return {'scope':scope,'authenticated':True}
+
 
     def ensure_result(code):
         if code==-1: raise HTTPException(401,'Installation expired')

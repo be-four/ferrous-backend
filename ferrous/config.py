@@ -31,6 +31,15 @@ class Settings:
                    env('FERROUS_DOCS','false').lower()=='true',
                    tuple(x.strip() for x in env('FERROUS_CORS_ORIGINS','').split(',') if x.strip() and x.strip()!='*'))
 
+    def admin_key(self, scope):
+        return {'read': self.read_key, 'live': self.live_key, 'write': self.write_key}[scope]
+
+    @staticmethod
+    def valid_admin_key(value):
+        # Bearer credentials must be printable ASCII without whitespace.
+        # Never silently modify a configured credential.
+        return len(value) >= 32 and all(33 <= ord(c) <= 126 for c in value)
+
     def ready(self):
         keys=(self.read_key,self.live_key,self.write_key,self.rate_secret)
         u=urlsplit(self.url)

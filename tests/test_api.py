@@ -103,3 +103,46 @@ def test_request_size():
 
 def test_utc_periods():
     assert periods(0)=={'day':'1970-01-01','week':'1970-W01','month':'1970-01'}
+
+
+def test_admin_auth_probes_scope_matrix_and_no_mutation():
+    c,f=setup()
+    keys={'read':SET.read_key,'live':SET.live_key,'write':SET.write_key}
+    for scope in keys:
+        path='/api/v1/admin/auth/'+scope
+        assert c.get(path).status_code==401
+        for supplied,key in keys.items():
+            response=c.get(path,headers=hdr(key))
+            assert response.status_code==(200 if supplied==scope else 403)
+            if supplied==scope:
+                assert response.json()=={'scope':scope,'authenticated':True}
+            else:
+                assert response.json()=={'detail':'Admin scope required'}
+        assert c.get(path,headers=hdr('*'*40)).status_code==403
+        assert c.get(path,headers=hdr('wrong')).status_code==403
+    assert len(f.calls)==3
+    assert all(call[0]==S.RATE for call in f.calls)
+
+
+def test_admin_auth_diagnostics_no_secret_leak(caplog):
+    import logging
+    from dataclasses import replace
+    caplog.set_level(logging.INFO,logger='ferrous')
+    c,f=setup()
+    path='/api/v1/admin/auth/read'
+    candidate='x'*40
+    bad=c.get(path,headers=hdr(candidate))
+    assert bad.status_code==403
+    assert 'id='+bad.headers['x-request-id']+' scope=read result=credential_mismatch' in caplog.text
+    assert c.get(path).status_code==401
+    assert 'result=missing_bearer' in caplog.text
+    # ASGI header bytes can contain Latin-1 even when browser input normally cannot.
+    assert c.get(path,headers=[(b'authorization',b'Bearer '+b'\xe9'*40)]).status_code==403
+    assert 'result=invalid_credential_format' in caplog.text
+    assert c.get(path,headers=hdr(SET.read_key)).status_code==200
+    assert 'result=verified' in caplog.text
+    for value in (candidate,SET.read_key,SET.live_key,SET.write_key,SET.rate_secret):
+        assert value not in caplog.text and value not in bad.text
+    with TestClient(create_app(replace(SET,read_key=' '+SET.read_key),f)) as invalid:
+        assert invalid.get(path,headers=hdr(SET.read_key)).status_code==403
+    assert 'result=invalid_configuration' in caplog.text
