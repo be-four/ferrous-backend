@@ -1,0 +1,267 @@
+import hashlib, hmac, json, logging, secrets, time
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID, uuid4
+from fastapi import FastAPI, Depends, HTTPException, Request, Query, Response
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from .config import Settings
+from .store import RedisStore, StoreError
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig
+from . import scripts as S
+
+log=logging.getLogger('ferrous')
+TTL=90*86400
+PREFIX='/api/v1'
+bearer=HTTPBearer(auto_error=False)
+
+def dump(value):
+    return json.dumps(value,separators=(',',':'),ensure_ascii=False)
+
+def obj(value):
+    return json.loads(value) if isinstance(value,str) else value
+
+def mapping(value):
+    if isinstance(value,dict): return value
+    return dict(zip(value[::2],value[1::2])) if value else {}
+
+def digest(value): return hashlib.sha256(value.encode()).hexdigest()
+def clock(): return int(time.time())
+def periods(ts):
+    dt=datetime.fromtimestamp(ts,timezone.utc)
+    iso=dt.isocalendar()
+    return {'day':dt.strftime('%Y-%m-%d'),'week':f'{iso.year}-W{iso.week:02d}','month':dt.strftime('%Y-%m')}
+
+def create_app(settings=None,store=None):
+    settings=settings or Settings.load()
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+        if store is None: await app.state.store.close()
+    app=FastAPI(title='Ferrous Cloud',version='1.0.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app.state.store=store or RedisStore(settings)
+    if settings.origins:
+        app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
+    db=app.state.store
+
+    @app.middleware('http')
+    async def security(request,call_next):
+        request_id=uuid4().hex
+        t=time.monotonic()
+        try:
+            if request.method in ('POST','PUT','PATCH'):
+                size=request.headers.get('content-length')
+                if size is not None and (not size.isdigit() or int(size)>131072):
+                    return JSONResponse({'detail':'Request too large'},413)
+                # Enforce actual streamed size even when Content-Length is missing or incorrect.
+                original=request.receive
+                total=0
+                async def receive():
+                    nonlocal total
+                    msg=await original()
+                    total+=len(msg.get('body',b''))
+                    if total>131072: raise HTTPException(413,'Request too large')
+                    return msg
+                request._receive=receive
+            response=await call_next(request)
+        except Exception:
+            log.error('request_failed id=%s',request_id)
+            response=JSONResponse({'detail':'Internal service error'},500)
+        response.headers['X-Request-ID']=request_id
+        response.headers['X-Content-Type-Options']='nosniff'
+        response.headers['Cache-Control']='no-store'
+        response.headers['Referrer-Policy']='no-referrer'
+        log.info('request id=%s status=%s duration_ms=%d',request_id,response.status_code,(time.monotonic()-t)*1000)
+        return response
+
+    @app.exception_handler(StoreError)
+    async def unavailable(request,exc):
+        return JSONResponse({'detail':'Storage temporarily unavailable'},503,headers={'Retry-After':'10'})
+
+    async def limit(bucket,maximum,window=60,cost=1):
+        n=await db.script(S.RATE,[f'rate:{bucket}:{clock()//window}'],cost,window+5)
+        if int(n)>maximum: raise HTTPException(429,'Rate limit exceeded',headers={'Retry-After':str(window)})
+
+    async def public_limit(request,kind,maximum=60):
+        # Vercel overwrites this header. Outside Vercel use the direct connection IP.
+        import os
+        ip=request.headers.get('x-vercel-forwarded-for','').split(',')[0].strip() if os.getenv('VERCEL') else ''
+        ip=ip or (request.client.host if request.client else 'unknown')
+        fingerprint=hmac.new(settings.rate_secret.encode(),ip.encode(),hashlib.sha256).hexdigest()[:32]
+        await limit(f'public:{kind}:{fingerprint}',maximum)
+
+    def credentials(auth):
+        if not auth: raise HTTPException(401,'Bearer credential required',headers={'WWW-Authenticate':'Bearer'})
+        return auth.credentials
+
+    async def user(auth:HTTPAuthorizationCredentials|None=Depends(bearer)):
+        token=credentials(auth)
+        try:
+            uid,secret=token.split('.',1)
+            if UUID(uid).hex!=uid or len(secret)!=43: raise ValueError()
+        except ValueError: raise HTTPException(401,'Invalid installation credential')
+        hashed=digest(secret)
+        raw=await db.command('GET',db.key('user:'+uid))
+        if not raw or not hmac.compare_digest(obj(raw)['digest'],hashed): raise HTTPException(401,'Invalid or expired installation credential')
+        await limit('user:'+uid,120)
+        return uid,hashed,obj(raw)
+
+    def admin(scope):
+        async def check(auth:HTTPAuthorizationCredentials|None=Depends(bearer)):
+            token=credentials(auth)
+            key={'read':settings.read_key,'live':settings.live_key,'write':settings.write_key}[scope]
+            if len(key)<32 or not hmac.compare_digest(token,key): raise HTTPException(403,'Admin scope required')
+            await limit('admin:'+scope,120)
+            return scope
+        return check
+    read=admin('read'); live=admin('live'); write=admin('write')
+
+    def ensure_result(code):
+        if code==-1: raise HTTPException(401,'Installation expired')
+        if code==-2: raise HTTPException(403,'Analytics consent required')
+
+    @app.get('/')
+    async def root(): return {'service':'Ferrous Cloud','api_version':'v1','baseline':'1.21.0'}
+
+    @app.get('/health/live')
+    async def health(): return {'status':'ok'}
+
+    @app.get('/health/ready')
+    async def ready():
+        pong=await db.command('PING')
+        if pong!='PONG': raise StoreError('Unexpected health response')
+        return {'status':'ready','storage':'redis'}
+
+    @app.post(PREFIX+'/installations',status_code=201)
+    async def register(body:Register,request:Request):
+        await public_limit(request,'register',10)
+        await limit('register:global',600)
+        uid=uuid4().hex; secret=secrets.token_urlsafe(32); now=clock()
+        profile={'digest':digest(secret),'created_at':now,'app_version':body.app_version,'consent':body.consent.model_dump()}
+        n=await db.script(S.REGISTER,['user:'+uid,'installations','installations_total'],dump(profile),uid,TTL,now+TTL)
+        if not n: raise HTTPException(503,'Retry registration')
+        return {'installation_id':uid,'access_token':uid+'.'+secret,'token_type':'bearer','expires_after_inactivity_seconds':TTL,'consent':body.consent}
+
+    @app.get(PREFIX+'/me')
+    async def me(u=Depends(user)):
+        uid,_,p=u
+        return {'installation_id':uid,'created_at':p['created_at'],'consent':p['consent'],'registered_app_version':p['app_version']}
+
+    @app.put(PREFIX+'/me/consent')
+    async def consent(body:Consent,u=Depends(user)):
+        uid,h,_=u
+        n=await db.script(S.CONSENT,['user:'+uid,'history:'+uid,'live:'+uid,'active','live_index','playing'],h,dump(body.model_dump()),uid)
+        if not n: raise HTTPException(401,'Installation expired')
+        return body
+
+    @app.delete(PREFIX+'/me',status_code=204)
+    async def delete(u=Depends(user)):
+        uid,h,_=u
+        n=await db.script(S.DELETE,['user:'+uid,'history:'+uid,'live:'+uid,'dedupe:'+uid,'active','live_index','installations','playing','seq:'+uid],h,uid)
+        if not n: raise HTTPException(401,'Installation expired')
+        return Response(status_code=204)
+
+    @app.get(PREFIX+'/me/history')
+    async def history(u=Depends(user),limit_rows:int=Query(50,ge=1,le=200)):
+        uid,_,p=u
+        if not p['consent']['analytics']: raise HTTPException(403,'Analytics consent required')
+        rows=await db.command('LRANGE',db.key('history:'+uid),0,limit_rows-1)
+        return {'events':[obj(x) for x in rows if obj(x).get('received_at',0)>=clock()-30*86400]}
+
+    @app.post(PREFIX+'/telemetry/events')
+    async def events(body:Batch,u=Depends(user)):
+        uid,h,p=u
+        if not p['consent']['analytics']: raise HTTPException(403,'Analytics consent required')
+        now=clock(); payload=[]
+        for event in body.events:
+            if not now-7*86400<=event.occurred_at<=now+60: raise HTTPException(422,'Event timestamp outside seven-day upload window')
+            e=event.model_dump(mode='json',exclude_none=True)
+            e['periods']=list(periods(min(now,event.occurred_at)).values()); payload.append(e)
+        await limit('event-minute:'+uid,300,cost=len(payload))
+        await limit('event-day:'+uid,10000,86400,len(payload))
+        n,dup=await db.script(S.INGEST,['user:'+uid,'dedupe:'+uid,'history:'+uid,'installations'],h,dump(payload),now,settings.namespace,TTL,now+TTL,uid)
+        ensure_result(n)
+        return {'accepted':n,'duplicates':dup}
+
+    @app.post(PREFIX+'/telemetry/heartbeat')
+    async def heartbeat(body:Heartbeat,u=Depends(user)):
+        uid,h,p=u
+        if not p['consent']['analytics']: raise HTTPException(403,'Analytics consent required')
+        await limit('heartbeat:'+uid,15)
+        now=clock(); data=body.model_dump(mode='json',exclude_none=True)
+        data['received_at']=now
+        n=await db.script(S.HEARTBEAT,['user:'+uid,'seq:'+uid,'active','live_index','live:'+uid,'installations','playing'],h,dump(data),uid,now+120,TTL,now+TTL)
+        ensure_result(n)
+        return {'accepted':n==1,'active_window_seconds':120,'recommended_interval_seconds':45}
+
+    @app.get(PREFIX+'/bootstrap')
+    async def bootstrap(request:Request,app_version:str=Query(pattern=r'^\d{1,5}\.\d{1,5}\.\d{1,5}$')):
+        await public_limit(request,'bootstrap',120)
+        now=clock(); raw=await db.command('GET',db.key('config'))
+        config=RemoteConfig.model_validate(obj(raw)) if raw else RemoteConfig()
+        raw_ann=await db.command('HGETALL',db.key('announcements'))
+        announcements=[{'id':k,**obj(v)} for k,v in mapping(raw_ann).items()]
+        announcements=[a for a in announcements if a['enabled'] and a['starts_at']<=now<a['ends_at']]
+        announcements.sort(key=lambda a:(-a['priority'],-a['starts_at'],a['id']))
+        v=lambda s:tuple(map(int,s.split('.')))
+        return {'server_time':now,'config':config,'update_required':v(app_version)<v(config.minimum_version),'update_available':v(app_version)<v(config.latest_version),'announcements':announcements[:20]}
+
+    @app.get(PREFIX+'/admin/overview',dependencies=[Depends(read)])
+    async def overview():
+        now=clock(); day=periods(now)['day']
+        registered,active,playing,shared,total,counts=await db.script(S.OVERVIEW,['installations','active','playing','live_index','installations_total','agg:'+day+':counts'],now)
+        return {'as_of':now,'registered_installations':int(registered),'active_installations':int(active),'playing_installations':int(playing),'sharing_live_listening':int(shared),'registrations_lifetime':int(total),'today_utc':{k:int(v) for k,v in mapping(counts).items()}}
+
+    @app.get(PREFIX+'/admin/live',dependencies=[Depends(live)])
+    async def live_rows(offset:int=Query(0,ge=0,le=10000),limit_rows:int=Query(50,ge=1,le=100)):
+        rows=await db.script(S.LIVE,['live_index'],clock(),offset,limit_rows,settings.namespace)
+        return {'items':[{'installation_id':uid,**obj(raw)} for uid,raw in rows],'offset':offset,'next_offset':offset+len(rows) if len(rows)==limit_rows else None}
+
+    @app.get(PREFIX+'/admin/trending',dependencies=[Depends(read)])
+    async def trending(kind:Literal['tracks','artists']='artists',window:Literal['day','week','month']='day',limit_rows:int=Query(20,ge=1,le=100)):
+        period=periods(clock())[window]; base='agg:'+period+':'
+        rows=await db.script(S.TREND,[base+kind,base+('trackmeta' if kind=='tracks' else 'artistmeta')],limit_rows)
+        return {'period':period,'metric':'playback_started','items':[{'id':i,'starts':int(float(n)),'metadata':obj(m) if kind=='tracks' and m else m} for i,n,m in rows]}
+
+    @app.get(PREFIX+'/admin/timeseries',dependencies=[Depends(read)])
+    async def timeseries(days:int=Query(7,ge=1,le=31)):
+        now=clock()
+        keys=['agg:'+periods(now-i*86400)['day']+':counts' for i in reversed(range(days))]
+        rows=await db.script("local out={}; for _,k in ipairs(KEYS) do table.insert(out,redis.call('HGETALL',k)) end; return out",keys)
+        return {'timezone':'UTC','days':[{'date':k.split(':')[1],**{a:int(b) for a,b in mapping(row).items()}} for k,row in zip(keys,rows)]}
+
+    @app.get(PREFIX+'/admin/announcements',dependencies=[Depends(read)])
+    async def all_ann(): return {'items':[{'id':k,**obj(v)} for k,v in mapping(await db.command('HGETALL',db.key('announcements'))).items()]}
+
+    def audit(action,target): return dump({'time':clock(),'scope':'write','action':action,'target':target})
+
+    @app.put(PREFIX+'/admin/announcements/{announcement_id}',dependencies=[Depends(write)])
+    async def publish(announcement_id:UUID,body:Announcement):
+        aid=str(announcement_id)
+        n=await db.script(S.PUBLISH,['announcements','audit'],aid,dump(body.model_dump(mode='json')),audit('announcement.upsert',aid))
+        if not n: raise HTTPException(409,'Campaign limit reached; remove old announcements')
+        return {'id':aid,**body.model_dump(mode='json')}
+
+    @app.delete(PREFIX+'/admin/announcements/{announcement_id}',status_code=204,dependencies=[Depends(write)])
+    async def unpublish(announcement_id:UUID):
+        aid=str(announcement_id)
+        await db.script(S.UNPUBLISH,['announcements','audit'],aid,audit('announcement.delete',aid))
+        return Response(status_code=204)
+
+    @app.get(PREFIX+'/admin/config',dependencies=[Depends(read)])
+    async def get_config():
+        raw=await db.command('GET',db.key('config'))
+        return obj(raw) if raw else RemoteConfig()
+
+    @app.put(PREFIX+'/admin/config',dependencies=[Depends(write)])
+    async def set_config(body:RemoteConfig):
+        await db.script(S.CONFIG,['config','audit'],dump(body.model_dump(mode='json')),audit('config.update','global'))
+        return body
+
+    @app.get(PREFIX+'/admin/audit',dependencies=[Depends(read)])
+    async def audit_log(limit_rows:int=Query(50,ge=1,le=100)):
+        return {'items':[obj(x) for x in await db.command('LRANGE',db.key('audit'),0,limit_rows-1)]}
+
+    return app
