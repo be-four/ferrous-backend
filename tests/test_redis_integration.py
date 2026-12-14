@@ -83,3 +83,13 @@ def test_public_trending_rolling_ranks(fixture):
     assert month['artists'][0]['name']=='artist:c'
     for i in range(15): add(0,'song:extra'+str(i),'artist:extra'+str(i),1)
     assert len(c.get('/api/v1/trending').json()['tracks'])==10
+
+def test_public_trending_artist_collaborations(fixture):
+    from ferrous.api import periods
+    c,db,s=fixture
+    base='agg:'+periods(int(time.time()))['day']+':'
+    for track,credits,score in [('song:a','Artist A, Artist B',4),('song:b','Artist A',3),('song:c','Artist B, Artist B',2)]:
+        db.r.zadd(db.key(base+'tracks'),{track:score})
+        db.r.hset(db.key(base+'trackmeta'),track,json.dumps({'title':track,'artist':credits}))
+    artists=c.get('/api/v1/trending').json()['artists']
+    assert [(x['name'],x['starts']) for x in artists]==[('Artist A',7),('Artist B',6)]

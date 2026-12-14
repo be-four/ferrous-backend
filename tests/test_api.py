@@ -169,7 +169,8 @@ def test_public_trending_contract():
         assert data['window']==window and data['timezone']=='UTC'
         assert data['metric']=='playback_started'
         assert data['tracks']==[{'id':'song:1','starts':5,'title':'Song','artist':'Artist'}]
-        assert data['artists']==[{'id':'artist:1','starts':5,'name':'Artist'}]
+        assert data['artists'][0]['id'].startswith('artist:')
+        assert data['artists'][0]['starts']==5 and data['artists'][0]['name']=='Artist'
         call=next(x for x in reversed(f.calls) if x[0]==S.PUBLIC_TREND)
         assert len(call[1])==4*days and call[2]==(days,)
     assert c.get('/api/v1/trending?window=year').status_code==422

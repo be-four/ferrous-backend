@@ -252,7 +252,7 @@ def create_app(settings=None,store=None):
         return {'window':window,'timezone':'UTC','from_date':dates[-1],'through_date':dates[0],
                 'as_of':now,'metric':'playback_started',
                 'tracks':[{'id':i,'starts':int(float(n)),'title':obj(m)['title'],'artist':obj(m)['artist']} for i,n,m in tracks],
-                'artists':[{'id':i,'starts':int(float(n)),'name':m} for i,n,m in artists]}
+                'artists':[{'id':'artist:'+digest(i),'starts':int(float(n)),'name':m} for i,n,m in artists]}
 
     @app.get(PREFIX+'/admin/overview',dependencies=[Depends(read)])
     async def overview():

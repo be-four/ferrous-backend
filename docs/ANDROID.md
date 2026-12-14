@@ -35,3 +35,5 @@ Bootstrap: call on start and periodically with throttling; use last known safe c
 
 ## Public Ferrous Trending (1.24.0)
 GET /api/v1/trending?window=day|week|month returns up to ten tracks and ten artists ordered by playback starts, over today or the last 7/30 UTC calendar days including today. No credential is needed to read charts. Contributions remain subject to existing analytics consent and private-session rules; no installation identifiers, personal histories or live listening records are returned. Empty arrays mean there is insufficient recorded activity. Results are not external provider charts.
+
+Public artist charts derive individual comma-separated credited names from catalog track metadata, merging case-insensitively where supported. A collaborative play counts once for each distinct credited artist; the aggregate is not a unique-listener metric. Names are a best-effort identity when canonical artist IDs are missing.

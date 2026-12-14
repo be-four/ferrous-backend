@@ -34,24 +34,40 @@ CONFIG='''redis.call('SET',KEYS[1],ARGV[1]); redis.call('LPUSH',KEYS[2],ARGV[2])
 # Sum complete daily rankings across the requested UTC dates before selecting the top ten.
 # ZUNION is read-only; do not create temporary keys or expose individual events.
 PUBLIC_TREND="""local days=tonumber(ARGV[1])
-local function top(offset)
- local args={days}
- for j=1,days do table.insert(args,KEYS[offset+j]) end
- table.insert(args,'WITHSCORES')
- local rows=redis.call('ZUNION',unpack(args))
- local result={}
- for j=#rows-1,1,-2 do
-  local id=rows[j]
+local args={days}
+for j=1,days do table.insert(args,KEYS[j]) end
+table.insert(args,'WITHSCORES')
+local rows=redis.call('ZUNION',unpack(args))
+local tracks={}
+local artists={}
+for j=#rows-1,1,-2 do
+ local id=rows[j]
+ if not string.match(id,'^demo:') and id~='private' then
   local meta=false
   for d=1,days do
-   meta=redis.call('HGET',KEYS[offset+days+d],id)
+   meta=redis.call('HGET',KEYS[days+d],id)
    if meta then break end
   end
-  if meta and not string.match(id,'^demo:') and not string.match(id,'^private$') then
-   table.insert(result,{id,rows[j+1],meta})
-   if #result==10 then break end
+  if meta then
+   local score=tonumber(rows[j+1])
+   local song=cjson.decode(meta)
+   if #tracks<10 then table.insert(tracks,{id,rows[j+1],meta}) end
+   local seen={}
+   for credit in string.gmatch(song.artist or '', '[^,]+') do
+    local name=string.match(credit,'^%s*(.-)%s*$')
+    local key=string.lower(name)
+    if key~='' and key~='unknown artist' and not seen[key] then
+     seen[key]=true
+     if not artists[key] then artists[key]={name=name,starts=0} end
+     artists[key].starts=artists[key].starts+score
+    end
+   end
   end
  end
- return result
 end
-return {top(0),top(2*days)}"""
+local ranked={}
+for key,value in pairs(artists) do table.insert(ranked,{key,value.starts,value.name}) end
+table.sort(ranked,function(a,b) if a[2]==b[2] then return a[1]<b[1] else return a[2]>b[2] end end)
+local top={}
+for j=1,math.min(10,#ranked) do table.insert(top,ranked[j]) end
+return {tracks,top}"""
