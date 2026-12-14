@@ -30,3 +30,28 @@ TREND='''local rows=redis.call('ZREVRANGE',KEYS[1],0,tonumber(ARGV[1])-1,'WITHSC
 PUBLISH='''if redis.call('HEXISTS',KEYS[1],ARGV[1])==0 and redis.call('HLEN',KEYS[1])>=200 then return 0 end; redis.call('HSET',KEYS[1],ARGV[1],ARGV[2]); redis.call('LPUSH',KEYS[2],ARGV[3]); redis.call('LTRIM',KEYS[2],0,999); return 1'''
 UNPUBLISH='''local n=redis.call('HDEL',KEYS[1],ARGV[1]); if n==1 then redis.call('LPUSH',KEYS[2],ARGV[2]); redis.call('LTRIM',KEYS[2],0,999) end; return n'''
 CONFIG='''redis.call('SET',KEYS[1],ARGV[1]); redis.call('LPUSH',KEYS[2],ARGV[2]); redis.call('LTRIM',KEYS[2],0,999); return 1'''
+
+# Sum complete daily rankings across the requested UTC dates before selecting the top ten.
+# ZUNION is read-only; do not create temporary keys or expose individual events.
+PUBLIC_TREND="""local days=tonumber(ARGV[1])
+local function top(offset)
+ local args={days}
+ for j=1,days do table.insert(args,KEYS[offset+j]) end
+ table.insert(args,'WITHSCORES')
+ local rows=redis.call('ZUNION',unpack(args))
+ local result={}
+ for j=#rows-1,1,-2 do
+  local id=rows[j]
+  local meta=false
+  for d=1,days do
+   meta=redis.call('HGET',KEYS[offset+days+d],id)
+   if meta then break end
+  end
+  if meta and not string.match(id,'^demo:') and not string.match(id,'^private$') then
+   table.insert(result,{id,rows[j+1],meta})
+   if #result==10 then break end
+  end
+ end
+ return result
+end
+return {top(0),top(2*days)}"""

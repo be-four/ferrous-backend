@@ -239,6 +239,21 @@ def create_app(settings=None,store=None):
         announcements.sort(key=lambda a:(-a['priority'],-a['starts_at'],a['id']))
         return {'server_time':now,'config':config,'update_required':v(app_version)<v(config.minimum_version),'update_available':v(app_version)<v(config.latest_version),'announcements':announcements[:20]}
 
+    @app.get(PREFIX+'/trending')
+    async def public_trending(request:Request,window:Literal['day','week','month']='day'):
+        await public_limit(request,'trending',30)
+        now=clock()
+        days={'day':1,'week':7,'month':30}[window]
+        dates=[periods(now-i*86400)['day'] for i in range(days)]
+        bases=['agg:'+d+':' for d in dates]
+        keys=[base+suffix for suffix in ('tracks','trackmeta','artists','artistmeta') for base in bases]
+        tracks,artists=await db.script(S.PUBLIC_TREND,keys,days)
+        # Only catalog metadata and aggregate counts, never installation IDs or history.
+        return {'window':window,'timezone':'UTC','from_date':dates[-1],'through_date':dates[0],
+                'as_of':now,'metric':'playback_started',
+                'tracks':[{'id':i,'starts':int(float(n)),'title':obj(m)['title'],'artist':obj(m)['artist']} for i,n,m in tracks],
+                'artists':[{'id':i,'starts':int(float(n)),'name':m} for i,n,m in artists]}
+
     @app.get(PREFIX+'/admin/overview',dependencies=[Depends(read)])
     async def overview():
         now=clock(); day=periods(now)['day']

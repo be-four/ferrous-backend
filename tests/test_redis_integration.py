@@ -57,3 +57,29 @@ def test_campaign_and_config(fixture):
     boot=c.get('/api/v1/bootstrap?app_version=1.21.0').json();assert boot['update_available'];assert len(boot['announcements'])==1
     assert c.delete(path,headers=h).status_code==204
     assert not c.get('/api/v1/bootstrap?app_version=1.21.0').json()['announcements']
+
+def test_public_trending_rolling_ranks(fixture):
+    from ferrous.api import periods
+    c,db,s=fixture
+    now=int(time.time())
+    assert c.get('/api/v1/trending').json()['tracks']==[]
+    # Use the disposable database only, including older dates outside upload retention.
+    def add(days,track,artist,count):
+        b='agg:'+periods(now-days*86400)['day']+':'
+        db.r.zadd(db.key(b+'tracks'),{track:count})
+        db.r.zincrby(db.key(b+'artists'),count,artist)
+        db.r.hset(db.key(b+'trackmeta'),track,json.dumps({'title':track,'artist':artist}))
+        db.r.hset(db.key(b+'artistmeta'),artist,artist)
+    add(0,'song:a','artist:a',2)
+    add(0,'song:b','artist:b',4)
+    add(1,'song:a','artist:a',5)
+    add(8,'song:c','artist:c',12)
+    add(30,'song:old','artist:old',99)
+    assert [x['id'] for x in c.get('/api/v1/trending?window=day').json()['tracks']]==['song:b','song:a']
+    week=c.get('/api/v1/trending?window=week').json()
+    assert week['tracks'][0]['id']=='song:a' and week['tracks'][0]['starts']==7
+    month=c.get('/api/v1/trending?window=month').json()
+    assert [x['id'] for x in month['tracks']]==['song:c','song:a','song:b']
+    assert month['artists'][0]['name']=='artist:c'
+    for i in range(15): add(0,'song:extra'+str(i),'artist:extra'+str(i),1)
+    assert len(c.get('/api/v1/trending').json()['tracks'])==10
