@@ -1,0 +1,105 @@
+import time, uuid, json
+from fastapi.testclient import TestClient
+from ferrous.api import create_app, periods
+from ferrous.config import Settings
+from ferrous.store import StoreError
+from ferrous import scripts as S
+
+SET=Settings('https://redis.example','token','ferrous:test','r'*40,'l'*40,'w'*40,'s'*40,True,())
+class Fake:
+    """Route contract double; does not claim to implement Redis or Lua."""
+    def __init__(self): self.values={};self.calls=[];self.fail=False
+    def key(self,k): return 'ferrous:test:'+k
+    async def command(self,*args):
+        self.calls.append(args)
+        if self.fail: raise StoreError()
+        if args[0]=='PING':return 'PONG'
+        if args[0]=='GET':return self.values.get(args[1])
+        if args[0]=='HGETALL':return []
+        if args[0]=='LRANGE':return []
+        raise AssertionError(args)
+    async def script(self,s,keys,*args):
+        self.calls.append((s,keys,args))
+        if self.fail: raise StoreError()
+        if s==S.RATE:return 1
+        if s==S.REGISTER:self.values[self.key(keys[0])]=args[0];return 1
+        if s==S.CONSENT:
+            p=json.loads(self.values[self.key(keys[0])]);p['consent']=json.loads(args[1]);self.values[self.key(keys[0])]=json.dumps(p);return 1
+        if s==S.DELETE:self.values.pop(self.key(keys[0]),None);return 1
+        if s==S.INGEST:return [len(json.loads(args[1])),0]
+        if s==S.HEARTBEAT:return 1
+        if s==S.OVERVIEW:return [2,1,1,0,3,['playback_started','5']]
+        if s==S.TREND:return [['a','3','Artist']]
+        if s==S.LIVE:return []
+        if s in (S.PUBLISH,S.UNPUBLISH,S.CONFIG):return 1
+        if 'HGETALL' in s:return [[] for _ in keys]
+        raise AssertionError(s)
+
+def setup():
+    f=Fake();return TestClient(create_app(SET,f)),f
+
+def hdr(token):return {'Authorization':'Bearer '+token}
+def reg(c,analytics=False,live=False):
+    r=c.post('/api/v1/installations',json={'app_version':'1.21.0','consent':{'analytics':analytics,'live_listening':live}});assert r.status_code==201,r.text;return hdr(r.json()['access_token'])
+def event(**kw):return {'event_id':str(uuid.uuid4()),'occurred_at':int(time.time()),'kind':'app_opened',**kw}
+def track():return {'track_id':'spotify:1','artist_id':'artist:1','title':'Test song','artist':'Test artist'}
+
+def test_health_and_spec():
+    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==18
+    f.fail=True;assert c.get('/health/ready').status_code==503
+
+def test_no_default_analytics():
+    c,_=setup();h=reg(c);assert c.post('/api/v1/telemetry/events',headers=h,json={'events':[event()]}).status_code==403
+    assert c.post('/api/v1/telemetry/heartbeat',headers=h,json={'app_version':'1.21.0','sequence':1,'state':'idle'}).status_code==403
+
+def test_consent_update_and_delete():
+    c,_=setup();h=reg(c);assert c.put('/api/v1/me/consent',headers=h,json={'analytics':True,'live_listening':True}).status_code==200
+    assert c.get('/api/v1/me',headers=h).json()['consent']['analytics'];assert c.delete('/api/v1/me',headers=h).status_code==204;assert c.get('/api/v1/me',headers=h).status_code==401
+
+def test_invalid_consent():
+    c,_=setup();assert c.post('/api/v1/installations',json={'app_version':'1.21.0','consent':{'live_listening':True}}).status_code==422
+
+def test_event_ingestion_and_utc_periods():
+    c,f=setup();h=reg(c,True);r=c.post('/api/v1/telemetry/events',headers=h,json={'events':[event(kind='playback_started',track=track(),engine='yt-dlp')]});assert r.status_code==200,r.text;assert r.json()['accepted']==1
+    payload=json.loads(next(x for x in f.calls if x[0]==S.INGEST)[2][1]);assert len(payload[0]['periods'])==3
+
+def test_batch_limit_and_timestamp():
+    c,_=setup();h=reg(c,True);assert c.post('/api/v1/telemetry/events',headers=h,json={'events':[event() for _ in range(51)]}).status_code==422
+    assert c.post('/api/v1/telemetry/events',headers=h,json={'events':[event(occurred_at=1)]}).status_code==422
+
+def test_invalid_progress_and_track():
+    c,_=setup();h=reg(c,True);assert c.post('/api/v1/telemetry/events',headers=h,json={'events':[event(kind='playback_progress',track=track(),listened_seconds=61)]}).status_code==422
+    assert c.post('/api/v1/telemetry/events',headers=h,json={'events':[event(kind='playback_started')]}).status_code==422
+
+def test_heartbeat_validation():
+    c,_=setup();h=reg(c,True,True);b={'app_version':'1.21.0','sequence':1,'state':'playing'};assert c.post('/api/v1/telemetry/heartbeat',headers=h,json=b).status_code==422
+    assert c.post('/api/v1/telemetry/heartbeat',headers=h,json={**b,'track':track()}).json()['active_window_seconds']==120
+
+def test_admin_scopes():
+    c,_=setup();h=reg(c,True);assert c.get('/api/v1/admin/overview',headers=h).status_code==403
+    assert c.get('/api/v1/admin/overview').status_code==401;assert c.get('/api/v1/admin/live',headers=hdr(SET.read_key)).status_code==403
+    assert c.get('/api/v1/admin/live',headers=hdr(SET.live_key)).status_code==200
+    assert c.get('/api/v1/admin/overview',headers=hdr(SET.read_key)).json()['today_utc']['playback_started']==5
+
+def test_trending_and_timeseries():
+    c,_=setup();assert c.get('/api/v1/admin/trending',headers=hdr(SET.read_key)).json()['items'][0]['starts']==3
+    assert len(c.get('/api/v1/admin/timeseries?days=3',headers=hdr(SET.read_key)).json()['days'])==3
+
+def test_campaigns_validation_and_auth():
+    c,_=setup();path='/api/v1/admin/announcements/'+str(uuid.uuid4());now=int(time.time());b={'title':'New','body':'News','starts_at':now,'ends_at':now+60}
+    assert c.put(path,headers=hdr(SET.read_key),json=b).status_code==403
+    assert c.put(path,headers=hdr(SET.write_key),json={**b,'ends_at':now}).status_code==422
+    assert c.put(path,headers=hdr(SET.write_key),json={**b,'action_url':'http://example.org'}).status_code==422
+    assert c.put(path,headers=hdr(SET.write_key),json=b).status_code==200
+    assert c.delete(path,headers=hdr(SET.write_key)).status_code==204
+
+def test_config_and_bootstrap():
+    c,_=setup();p='/api/v1/admin/config';assert c.put(p,headers=hdr(SET.write_key),json={'minimum_version':'2.0.0'}).status_code==422
+    assert c.put(p,headers=hdr(SET.write_key),json={'latest_version':'2.0.0'}).status_code==200
+    assert c.get('/api/v1/bootstrap?app_version=1.20.0').json()['update_required'] is True
+
+def test_request_size():
+    c,_=setup();assert c.post('/api/v1/installations',content='x'*140000).status_code==413
+
+def test_utc_periods():
+    assert periods(0)=={'day':'1970-01-01','week':'1970-W01','month':'1970-01'}

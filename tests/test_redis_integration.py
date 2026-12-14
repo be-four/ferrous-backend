@@ -1,0 +1,59 @@
+"""Runs against an explicitly configured disposable Redis instance, never production."""
+import os, json, time, uuid
+import pytest
+from fastapi.testclient import TestClient
+from ferrous.api import create_app
+from ferrous.config import Settings
+
+URL=os.getenv('FERROUS_TEST_REDIS_URL')
+pytestmark=pytest.mark.skipif(not URL,reason='Disposable Redis not configured')
+
+class LocalRedis:
+    def __init__(self):
+        import redis
+        self.r=redis.Redis.from_url(URL,decode_responses=True)
+        self.ns='ferrous:integration:'+uuid.uuid4().hex
+    def key(self,k):return self.ns+':'+k
+    async def command(self,*args):return self.r.execute_command(*args)
+    async def script(self,s,keys,*args):return self.r.eval(s,len(keys),*(self.key(k) for k in keys),*args)
+    def close(self):
+        for k in self.r.scan_iter(match=self.ns+':*'):self.r.delete(k)
+        self.r.close()
+
+@pytest.fixture
+def fixture():
+    db=LocalRedis();s=Settings('https://example.org','token',db.ns,'r'*40,'l'*40,'w'*40,'s'*40,True,())
+    with TestClient(create_app(s,db)) as c:yield c,db,s
+    db.close()
+
+def headers(x):return {'Authorization':'Bearer '+x}
+
+def test_atomic_lifecycle(fixture):
+    c,db,s=fixture
+    r=c.post('/api/v1/installations',json={'app_version':'1.21.0','consent':{'analytics':True,'live_listening':True}});assert r.status_code==201,r.text
+    h=headers(r.json()['access_token']);uid=r.json()['installation_id'];now=int(time.time())
+    track={'track_id':'spotify:track','artist_id':'spotify:artist','title':'Song','artist':'Artist'}
+    b={'events':[{'event_id':str(uuid.uuid4()),'kind':'playback_started','occurred_at':now,'track':track,'engine':'yt-dlp'}]}
+    for expected in [{'accepted':1,'duplicates':0},{'accepted':0,'duplicates':1}]:
+        response=c.post('/api/v1/telemetry/events',json=b,headers=h);assert response.json()==expected,response.text
+    assert c.get('/api/v1/admin/trending',headers=headers(s.read_key)).json()['items'][0]['starts']==1
+    hb={'app_version':'1.21.0','sequence':1,'state':'playing','track':track}
+    assert c.post('/api/v1/telemetry/heartbeat',json=hb,headers=h).json()['accepted']
+    assert not c.post('/api/v1/telemetry/heartbeat',json=hb,headers=h).json()['accepted']
+    assert c.get('/api/v1/admin/live',headers=headers(s.live_key)).json()['items'][0]['track']==track
+    o=c.get('/api/v1/admin/overview',headers=headers(s.read_key)).json();assert (o['registered_installations'],o['active_installations'],o['playing_installations'])==(1,1,1)
+    assert c.put('/api/v1/me/consent',json={'analytics':True,'live_listening':False},headers=h).status_code==200
+    assert c.get('/api/v1/admin/live',headers=headers(s.live_key)).json()['items']==[]
+    assert c.post('/api/v1/telemetry/heartbeat',json={**hb,'sequence':2},headers=h).status_code==200
+    assert c.get('/api/v1/admin/overview',headers=headers(s.read_key)).json()['registered_installations']==1
+    assert c.delete('/api/v1/me',headers=h).status_code==204
+    assert not db.r.exists(db.key('user:'+uid),db.key('history:'+uid),db.key('seq:'+uid),db.key('dedupe:'+uid))
+    assert c.get('/api/v1/admin/overview',headers=headers(s.read_key)).json()['registered_installations']==0
+
+def test_campaign_and_config(fixture):
+    c,db,s=fixture;now=int(time.time());path='/api/v1/admin/announcements/'+str(uuid.uuid4());h=headers(s.write_key)
+    assert c.put(path,json={'title':'New','body':'Update','starts_at':now-1,'ends_at':now+600},headers=h).status_code==200
+    assert c.put('/api/v1/admin/config',json={'latest_version':'1.22.0'},headers=h).status_code==200
+    boot=c.get('/api/v1/bootstrap?app_version=1.21.0').json();assert boot['update_available'];assert len(boot['announcements'])==1
+    assert c.delete(path,headers=h).status_code==204
+    assert not c.get('/api/v1/bootstrap?app_version=1.21.0').json()['announcements']
