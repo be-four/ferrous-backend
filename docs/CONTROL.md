@@ -1,0 +1,13 @@
+# Ferrous Control — Operations studio
+
+Live route: /ferrous-control.html (also /control). The same-origin, single-file UI uses the existing FastAPI /api/v1 routes and Upstash Redis. There is no separate storage, account service or browser-side admin secret.
+
+Open the dashboard and provide production FERROUS_ADMIN_READ_KEY, optional FERROUS_ADMIN_WRITE_KEY and FERROUS_ADMIN_LIVE_KEY from Vercel project settings. These are independent bearer keys. Read is verified during unlock; write/live are validated by their own endpoints. Never embed them in the APK or commit them. Credentials are kept only in page memory; reload/lock clears access. The UI has a 30-minute inactivity lock and same-origin CSP. Restrict access to Vercel settings to authorized operators.
+
+Campaigns use the exact Announcement model: title/body, news/promotion/maintenance/update, priority, start/end Unix seconds, enabled and optional HTTPS link. Dates shown use local time; server evaluates UTC epoch. Bootstrap returns at most 20 active announcements, sorted by backend priority and start date. Android 1.22.0 reads this without registration. Device announcement preferences, dismissals, global flags, offline cache, startup and foreground polling affect display. This is pull delivery, not push notification delivery.
+
+Version config controls minimum/latest and HTTPS update links. Android currently allows only https://github.com/be-four/ferrous/releases/ links for updates; publish a properly signed release first. Required update is advisory in the existing app, not a hard lockout. Maintenance text is advisory. The three Android-consumed feature keys are downloads_enabled, lyrics_enabled, announcements_enabled; others are stored but need corresponding client code. Save preserves additional boolean flags. No release/version/config change is performed automatically by deployment.
+
+Analytics represent opted-in installations only. Live details require separate live-listening consent and live key. The dashboard exposes no installation tokens and uses no external libraries or trackers. Production writes should be verified against the public bootstrap, and actual splash rendering needs physical-device testing.
+
+Source: ferrous-control.html. ferrous/control.py embeds the exact HTML to avoid missing static assets in Vercel serverless packaging. When editing the source, regenerate PAGE as a Python string literal and run tests/test_control.py to verify equality. CSP nonces are inserted only by the server. Do not host the source file directly on a different origin: its API requests intentionally target the same origin.
