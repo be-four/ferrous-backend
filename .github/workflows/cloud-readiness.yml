@@ -1,0 +1,27 @@
+name: Ferrous Cloud readiness
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cloud-readiness.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check public readiness without retaining response data
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request
+          try:
+              url = "https://ferrous-backend-liard.vercel.app/health/ready"
+              with urllib.request.urlopen(url, timeout=12) as r:
+                  ok = r.status == 200 and json.load(r).get("status") == "ready"
+          except Exception:
+              ok = False
+          raise SystemExit(0 if ok else 1)
+          PY
