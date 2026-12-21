@@ -11,6 +11,7 @@ from .config import Settings
 from .store import RedisStore, StoreError
 from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig
 from . import scripts as S
+from . import diagnostics
 
 log=logging.getLogger('ferrous')
 TTL=90*86400
@@ -45,6 +46,7 @@ def create_app(settings=None,store=None):
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
     db=app.state.store
+    diagnostics.mount(app, db)
 
     @app.middleware('http')
     async def security(request,call_next):
@@ -74,6 +76,7 @@ def create_app(settings=None,store=None):
         response.headers['X-Content-Type-Options']='nosniff'
         response.headers['Cache-Control']='no-store'
         response.headers['Referrer-Policy']='no-referrer'
+        diagnostics.observe(db, request, response, (time.monotonic()-t)*1000)
         log.info('request id=%s status=%s duration_ms=%d',request_id,response.status_code,(time.monotonic()-t)*1000)
         return response
 
