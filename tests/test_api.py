@@ -32,6 +32,14 @@ class Fake:
         if s==S.TREND:return [['a','3','Artist']]
         if s==S.PUBLIC_TREND:return [[['song:1','5',json.dumps({'title':'Song','artist':'Artist'})]],[['artist:1','5','Artist']]]
         if s==S.LIVE:return []
+        if s==S.CONFIG_CAS:
+            key=self.key(keys[0]);old=self.values.get(key,'')
+            if old!=args[0]:return 0
+            self.values[key]=args[1];return 1
+        if s==S.ASSISTANT_SET:
+            self.values[self.key(keys[0])]=args[0];return 1
+        if s==S.ASSISTANT_DELETE:
+            self.values.pop(self.key(keys[0]),None);return 1
         if s in (S.PUBLISH,S.UNPUBLISH,S.CONFIG):return 1
         if 'HGETALL' in s:return [[] for _ in keys]
         raise AssertionError(s)
@@ -46,7 +54,7 @@ def event(**kw):return {'event_id':str(uuid.uuid4()),'occurred_at':int(time.time
 def track():return {'track_id':'spotify:1','artist_id':'artist:1','title':'Test song','artist':'Test artist'}
 
 def test_health_and_spec():
-    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==19
+    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==22
     f.fail=True;assert c.get('/health/ready').status_code==503
 
 def test_no_default_analytics():
@@ -157,7 +165,7 @@ def test_rich_campaign_metadata_validation():
     campaign=Announcement(**base,image_url='https://i.scdn.co/image/example',action_label='Listen',placement='home',minimum_app_version='1.23.0')
     assert campaign.placement=='home'
     assert campaign.action_label=='Listen'
-    with pytest.raises(ValidationError): Announcement(**base,image_url='https://example.org/image.png')
+    assert Announcement(**base,image_url='https://example.org/image.png').image_url is not None
     with pytest.raises(ValidationError): Announcement(**base,minimum_app_version='2.0.0',maximum_app_version='1.0.0')
 
 def test_public_trending_contract():

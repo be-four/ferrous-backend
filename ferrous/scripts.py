@@ -71,3 +71,11 @@ table.sort(ranked,function(a,b) if a[2]==b[2] then return a[1]<b[1] else return 
 local top={}
 for j=1,math.min(10,#ranked) do table.insert(top,ranked[j]) end
 return {tracks,top}"""
+
+# Configuration CAS prevents an old controller from overwriting concurrently
+# changed v2 fields. Audit entries include action/target only.
+CONFIG_CAS="""local previous=redis.call('GET',KEYS[1]) or ''
+if previous~=ARGV[1] then return 0 end
+redis.call('SET',KEYS[1],ARGV[2]);redis.call('LPUSH',KEYS[2],ARGV[3]);redis.call('LTRIM',KEYS[2],0,999);return 1"""
+ASSISTANT_SET="""redis.call('SET',KEYS[1],ARGV[1]);redis.call('LPUSH',KEYS[2],ARGV[2]);redis.call('LTRIM',KEYS[2],0,999);return 1"""
+ASSISTANT_DELETE="""redis.call('DEL',KEYS[1]);redis.call('LPUSH',KEYS[2],ARGV[1]);redis.call('LTRIM',KEYS[2],0,999);return 1"""

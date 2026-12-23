@@ -7,11 +7,14 @@ from fastapi import FastAPI, Depends, HTTPException, Request, Query, Response
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from pydantic import ValidationError
 from .config import Settings
 from .store import RedisStore, StoreError
-from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider
 from . import scripts as S
-from . import diagnostics
+from . import diagnostics, assistant
 
 log=logging.getLogger('ferrous')
 TTL=90*86400
@@ -41,7 +44,7 @@ def create_app(settings=None,store=None):
     async def lifespan(app):
         yield
         if store is None: await app.state.store.close()
-    app=FastAPI(title='Ferrous Cloud',version='1.0.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app=FastAPI(title='Ferrous Cloud',version='2.0.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
     app.state.store=store or RedisStore(settings)
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
@@ -79,6 +82,13 @@ def create_app(settings=None,store=None):
         diagnostics.observe(db, request, response, (time.monotonic()-t)*1000)
         log.info('request id=%s status=%s duration_ms=%d',request_id,response.status_code,(time.monotonic()-t)*1000)
         return response
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat'):
+            # FastAPI validation normally echoes input; never echo keys or prompts.
+            return JSONResponse({'detail':'Invalid Assistant request'},422)
+        return await request_validation_exception_handler(request,exc)
 
     @app.exception_handler(StoreError)
     async def unavailable(request,exc):
@@ -228,13 +238,22 @@ def create_app(settings=None,store=None):
         ensure_result(n)
         return {'accepted':n==1,'active_window_seconds':120,'recommended_interval_seconds':45}
 
+    async def load_config():
+        raw=await db.command('GET',db.key('config'))
+        return RemoteConfig.model_validate(obj(raw)) if raw else RemoteConfig()
+
+    def available(config,feature):
+        if config.maintenance_enabled:
+            raise HTTPException(503,config.maintenance_title,headers={'Retry-After':'60'})
+        if config.features.get(feature,True) is False:
+            raise HTTPException(503,'Feature temporarily unavailable',headers={'Retry-After':'60'})
+
     @app.get(PREFIX+'/bootstrap')
     async def bootstrap(request:Request,app_version:str=Query(pattern=r'^\d{1,5}\.\d{1,5}\.\d{1,5}$')):
         await public_limit(request,'bootstrap',120)
-        now=clock(); raw=await db.command('GET',db.key('config'))
-        config=RemoteConfig.model_validate(obj(raw)) if raw else RemoteConfig()
+        now=clock(); config=await load_config()
         raw_ann=await db.command('HGETALL',db.key('announcements'))
-        announcements=[{'id':k,**obj(v)} for k,v in mapping(raw_ann).items()]
+        announcements=[{'id':k,**obj(v)} for k,v in mapping(raw_ann).items()] if config.features.get('announcements',True) else []
         announcements=[a for a in announcements if a['enabled'] and a['starts_at']<=now<a['ends_at']]
         v=lambda s:tuple(map(int,s.split('.')))
         version=v(app_version)
@@ -245,6 +264,7 @@ def create_app(settings=None,store=None):
     @app.get(PREFIX+'/trending')
     async def public_trending(request:Request,window:Literal['day','week','month']='day'):
         await public_limit(request,'trending',30)
+        available(await load_config(),'trending')
         now=clock()
         days={'day':1,'week':7,'month':30}[window]
         dates=[periods(now-i*86400)['day'] for i in range(days)]
@@ -301,13 +321,72 @@ def create_app(settings=None,store=None):
 
     @app.get(PREFIX+'/admin/config',dependencies=[Depends(read)])
     async def get_config():
-        raw=await db.command('GET',db.key('config'))
-        return obj(raw) if raw else RemoteConfig()
+        return await load_config()
 
     @app.put(PREFIX+'/admin/config',dependencies=[Depends(write)])
     async def set_config(body:RemoteConfig):
-        await db.script(S.CONFIG,['config','audit'],dump(body.model_dump(mode='json')),audit('config.update','global'))
-        return body
+        # PUT from legacy controllers omits new v2 fields. Merge explicit fields
+        # over current config, preserving unrelated settings. Atomic CAS protects
+        # concurrent writes and avoids silently resurrecting a disabled feature.
+        raw=await db.command('GET',db.key('config'))
+        current=RemoteConfig.model_validate(obj(raw)) if raw else RemoteConfig()
+        try:
+            changes=body.model_dump(mode='json',exclude_unset=True)
+            if 'features' in changes:
+                changes['features']={**current.features,**changes['features']}
+            config=RemoteConfig.model_validate({**current.model_dump(mode='json'),**changes})
+        except ValidationError:
+            raise HTTPException(422,'Invalid combined remote config') from None
+        if config.assistant_managed and ('assistant_managed' in body.model_fields_set or
+               'assistant_provider' in body.model_fields_set or 'assistant_model' in body.model_fields_set):
+            encrypted=await db.command('GET',db.key(assistant.key_name(config.assistant_provider)))
+            if not assistant.decrypt(config.assistant_provider,encrypted):
+                raise HTTPException(409,'Configure the selected Assistant provider credential first')
+        old=raw if isinstance(raw,str) else (dump(raw) if raw else '')
+        if not await db.script(S.CONFIG_CAS,['config','audit'],old,dump(config.model_dump(mode='json')),audit('config.update','global')):
+            raise HTTPException(409,'Configuration changed; reload and retry')
+        return config
+
+    @app.get(PREFIX+'/admin/assistant/status',dependencies=[Depends(read)])
+    async def assistant_status():
+        configured={}
+        for provider in assistant.PROVIDERS:
+            value=await db.command('GET',db.key(assistant.key_name(provider)))
+            configured[provider]=bool(assistant.decrypt(provider,value))
+        return {'providers':configured,'encryption_ready':assistant.vault() is not None}
+
+    @app.put(PREFIX+'/admin/assistant/credential',dependencies=[Depends(write)])
+    async def assistant_credential(body:AssistantCredential):
+        encoded=assistant.encrypt(body.provider,body.api_key.get_secret_value())
+        await db.script(S.ASSISTANT_SET,[assistant.key_name(body.provider),'audit'],encoded,
+                        audit('assistant.credential.rotate',body.provider))
+        return {'provider':body.provider,'configured':True}
+
+    @app.delete(PREFIX+'/admin/assistant/credential',status_code=204,dependencies=[Depends(write)])
+    async def assistant_remove(provider:Provider=Query(...)):
+        await db.script(S.ASSISTANT_DELETE,[assistant.key_name(provider),'audit'],
+                        audit('assistant.credential.delete',provider))
+        return Response(status_code=204)
+
+    @app.post(PREFIX+'/assistant/chat')
+    async def assistant_chat(body:AssistantChat,request:Request,u=Depends(user)):
+        config=await load_config()
+        available(config,'assistant')
+        if not config.assistant_managed:
+            raise HTTPException(503,'Managed Assistant disabled')
+        provider=config.assistant_provider
+        encoded=await db.command('GET',db.key(assistant.key_name(provider)))
+        key=assistant.decrypt(provider,encoded)
+        if not key:
+            raise HTTPException(503,'Managed Assistant unavailable')
+        uid,_,_=u
+        await public_limit(request,'assistant',10)
+        await limit('assistant:user:minute:'+uid,5)
+        await limit('assistant:user:day:'+uid,30,86400)
+        await limit('assistant:global:day',assistant.daily_limit(),86400)
+        text=await assistant.request_ai(provider,config.assistant_model,key,body)
+        return {'text':text,'provider':provider,'model':config.assistant_model}
+
 
     @app.get(PREFIX+'/admin/audit',dependencies=[Depends(read)])
     async def audit_log(limit_rows:int=Query(50,ge=1,le=100)):

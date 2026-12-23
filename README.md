@@ -39,3 +39,11 @@ Python 3.12 target. Copy `.env.example` to `.env`, populate with an isolated dev
 ## Verification status
 
 The connected Android repo `be-four/Ferrous--test` main branch reports `versionName = "1.0.0"` in `app/build.gradle.kts` and does not expose a release in the release-list response. Exact APK/source 1.21.0 was not available for a complete audit. This backend is intentionally version-tolerant; Android integration needs the exact source snapshot and signing/build procedure. No remote repository or Vercel project was modified or created. No managed database was provisioned. Local contract tests and Lua syntax checks were run; real Redis and hosted Upstash verification are explicit release gates, not claimed as completed. No measured capacity, uptime, privacy-law compliance, or Spotify-scale performance claim is made.
+
+## Ferrous Control Studio 2
+
+See [Control v2 rollout and API contract](docs/CONTROL_V2.md): authenticated feature
+and maintenance switches, public HTTPS campaign artwork and layouts, encrypted
+server-managed Assistant credentials and a bounded authenticated chat route. Existing
+Cloud/Android integrations keep API v1 compatibility. Maintenance is strictly
+opt-in; this release does not change active production settings.

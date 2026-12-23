@@ -1,11 +1,33 @@
 from typing import Annotated, Literal
+from ipaddress import ip_address
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, HttpUrl, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, HttpUrl, SecretStr, model_validator
 
 ID=Annotated[str,StringConstraints(pattern=r'^[A-Za-z0-9:_-]{1,128}$')]
 Label=Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=160)]
 Version=Annotated[str,StringConstraints(pattern=r'^\d{1,5}\.\d{1,5}\.\d{1,5}$')]
 Engine=Literal['yt-dlp','pytubefix','ferrous-ytm','offline','other']
+Provider=Literal['openai','groq','gemini','openrouter']
+ModelName=Annotated[str,StringConstraints(strip_whitespace=True,max_length=120,pattern=r'^[A-Za-z0-9_:/.-]*$')]
+
+def public_https(url, label):
+    """Validate link syntax without fetching or resolving arbitrary hosts."""
+    if not url: return
+    host=(url.host or '').rstrip('.').lower().strip('[]')
+    if url.scheme!='https' or url.username is not None or url.password is not None or url.port not in (None,443) or not host:
+        raise ValueError(f'{label}: public HTTPS URL required')
+    try:
+        address=ip_address(host)
+    except ValueError:
+        # Pydantic canonicalizes encoded/numeric IP addresses; reject local
+        # names, single labels and known non-public DNS domains. DNS rebinding
+        # cannot be ruled out by syntax alone; never fetch these URLs server-side.
+        if '.' not in host or host.endswith(('.local','.localhost','.internal','.home','.lan','.test','.invalid','.onion','.arpa')):
+            raise ValueError(f'{label}: local/private host prohibited')
+    else:
+        if not address.is_global or address.is_multicast:
+            raise ValueError(f'{label}: local/private host prohibited')
+
 
 class Model(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -70,17 +92,15 @@ class Announcement(Model):
     image_url: HttpUrl|None=None
     action_label: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=40)]='Learn more'
     placement: Literal['startup','home','both']='both'
+    layout: Literal['hero','banner','compact']='hero'
+    artwork_fit: Literal['cover','contain']='cover'
     minimum_app_version: Version='1.21.0'
     maximum_app_version: Version|None=None
     @model_validator(mode='after')
     def valid(self):
         if self.ends_at<=self.starts_at or self.ends_at-self.starts_at>366*86400: raise ValueError('Invalid announcement window')
-        if self.action_url and (self.action_url.scheme!='https' or self.action_url.username or self.action_url.password): raise ValueError('HTTPS action URL required')
-        if self.image_url:
-            u=self.image_url
-            host=u.host or ''
-            if u.scheme!='https' or u.username or u.password or u.port not in (None,443) or not (host=='i.scdn.co' or host.endswith('.public.blob.vercel-storage.com')):
-                raise ValueError('Use approved HTTPS campaign artwork hosting')
+        public_https(self.action_url, 'Action')
+        public_https(self.image_url, 'Artwork')
         if self.maximum_app_version and tuple(map(int,self.minimum_app_version.split('.')))>tuple(map(int,self.maximum_app_version.split('.'))):
             raise ValueError('Invalid campaign version range')
         return self
@@ -89,10 +109,57 @@ class RemoteConfig(Model):
     minimum_version: Version='1.21.0'
     latest_version: Version='1.21.0'
     update_url: HttpUrl|None=None
+    maintenance_enabled: bool=False
+    maintenance_title: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=100)]='Ferrous is under maintenance'
     maintenance_message: Annotated[str,StringConstraints(max_length=500)]=''
+    maintenance_url: HttpUrl|None=None
+    assistant_managed: bool=False
+    assistant_provider: Provider='openai'
+    assistant_model: ModelName=''
     features: dict[ID,bool]=Field(default_factory=dict,max_length=50)
     @model_validator(mode='after')
     def valid(self):
         if tuple(map(int,self.minimum_version.split('.')))>tuple(map(int,self.latest_version.split('.'))): raise ValueError('Minimum exceeds latest version')
-        if self.update_url and (self.update_url.scheme!='https' or self.update_url.username or self.update_url.password): raise ValueError('HTTPS update URL required')
+        public_https(self.update_url, 'Update')
+        public_https(self.maintenance_url, 'Maintenance')
+        # Older APKs read the *_enabled flags. Canonical settings win when
+        # both are provided; inject aliases only for fields that are present.
+        for key in ('downloads','lyrics','announcements'):
+            alias=key+'_enabled'
+            if key in self.features:
+                self.features[alias]=self.features[key]
+            elif alias in self.features:
+                self.features[key]=self.features[alias]
+        if len(self.features)>50:
+            raise ValueError('Too many feature flags including compatibility aliases')
+        if self.assistant_managed and not self.assistant_model: raise ValueError('Managed Assistant requires a model')
+        if self.assistant_model and ('..' in self.assistant_model or self.assistant_model.startswith(('/',':'))):
+            raise ValueError('Invalid model identifier')
+        if self.assistant_provider=='gemini' and self.assistant_model and not all(c.isalnum() or c in '-_.' for c in self.assistant_model):
+            raise ValueError('Gemini model must be a bare model name')
+        return self
+
+class AssistantCredential(Model):
+    provider: Provider
+    api_key: SecretStr
+    @model_validator(mode='after')
+    def valid(self):
+        key=self.api_key.get_secret_value()
+        if not 8<=len(key)<=1024 or not key.isascii() or any(ord(c)<33 or ord(c)>126 for c in key):
+            raise ValueError('Invalid provider credential')
+        return self
+
+class ChatMessage(Model):
+    role: Literal['user','assistant']
+    content: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=4000)]
+
+class AssistantChat(Model):
+    messages: list[ChatMessage]=Field(min_length=1,max_length=16)
+    max_tokens: int=Field(default=384,ge=1,le=768)
+    @model_validator(mode='after')
+    def valid(self):
+        if sum(len(x.content) for x in self.messages)>12000:
+            raise ValueError('Conversation exceeds input budget')
+        if self.messages[-1].role!='user':
+            raise ValueError('Last message must be from the user')
         return self

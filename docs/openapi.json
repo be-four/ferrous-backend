@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ferrous Cloud",
-    "version": "1.0.0"
+    "version": "2.0.0"
   },
   "paths": {
     "/": {
@@ -305,6 +305,49 @@
               "type": "string",
               "pattern": "^\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}$",
               "title": "App Version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trending": {
+      "get": {
+        "summary": "Public Trending",
+        "operationId": "public_trending_api_v1_trending_get",
+        "parameters": [
+          {
+            "name": "window",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "day",
+                "week",
+                "month"
+              ],
+              "type": "string",
+              "default": "day",
+              "title": "Window"
             }
           }
         ],
@@ -697,6 +740,150 @@
         ]
       }
     },
+    "/api/v1/admin/assistant/status": {
+      "get": {
+        "summary": "Assistant Status",
+        "operationId": "assistant_status_api_v1_admin_assistant_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/assistant/credential": {
+      "put": {
+        "summary": "Assistant Credential",
+        "operationId": "assistant_credential_api_v1_admin_assistant_credential_put",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantCredential"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Assistant Remove",
+        "operationId": "assistant_remove_api_v1_admin_assistant_credential_delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "openai",
+                "groq",
+                "gemini",
+                "openrouter"
+              ],
+              "type": "string",
+              "title": "Provider"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/assistant/chat": {
+      "post": {
+        "summary": "Assistant Chat",
+        "operationId": "assistant_chat_api_v1_assistant_chat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantChat"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/admin/audit": {
       "get": {
         "summary": "Audit Log",
@@ -805,6 +992,74 @@
               }
             ],
             "title": "Action Url"
+          },
+          "image_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2083,
+                "minLength": 1,
+                "format": "uri"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Url"
+          },
+          "action_label": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Action Label",
+            "default": "Learn more"
+          },
+          "placement": {
+            "type": "string",
+            "enum": [
+              "startup",
+              "home",
+              "both"
+            ],
+            "title": "Placement",
+            "default": "both"
+          },
+          "layout": {
+            "type": "string",
+            "enum": [
+              "hero",
+              "banner",
+              "compact"
+            ],
+            "title": "Layout",
+            "default": "hero"
+          },
+          "artwork_fit": {
+            "type": "string",
+            "enum": [
+              "cover",
+              "contain"
+            ],
+            "title": "Artwork Fit",
+            "default": "cover"
+          },
+          "minimum_app_version": {
+            "type": "string",
+            "pattern": "^\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}$",
+            "title": "Minimum App Version",
+            "default": "1.21.0"
+          },
+          "maximum_app_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum App Version"
           }
         },
         "additionalProperties": false,
@@ -816,6 +1071,59 @@
           "ends_at"
         ],
         "title": "Announcement"
+      },
+      "AssistantChat": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "type": "array",
+            "maxItems": 16,
+            "minItems": 1,
+            "title": "Messages"
+          },
+          "max_tokens": {
+            "type": "integer",
+            "maximum": 768.0,
+            "minimum": 1.0,
+            "title": "Max Tokens",
+            "default": 384
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "messages"
+        ],
+        "title": "AssistantChat"
+      },
+      "AssistantCredential": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "groq",
+              "gemini",
+              "openrouter"
+            ],
+            "title": "Provider"
+          },
+          "api_key": {
+            "type": "string",
+            "format": "password",
+            "title": "Api Key",
+            "writeOnly": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "provider",
+          "api_key"
+        ],
+        "title": "AssistantCredential"
       },
       "Batch": {
         "properties": {
@@ -835,6 +1143,31 @@
           "events"
         ],
         "title": "Batch"
+      },
+      "ChatMessage": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "user",
+              "assistant"
+            ],
+            "title": "Role"
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Content"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "title": "ChatMessage"
       },
       "Consent": {
         "properties": {
@@ -1039,10 +1372,59 @@
             ],
             "title": "Update Url"
           },
+          "maintenance_enabled": {
+            "type": "boolean",
+            "title": "Maintenance Enabled",
+            "default": false
+          },
+          "maintenance_title": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Maintenance Title",
+            "default": "Ferrous is under maintenance"
+          },
           "maintenance_message": {
             "type": "string",
             "maxLength": 500,
             "title": "Maintenance Message",
+            "default": ""
+          },
+          "maintenance_url": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 2083,
+                "minLength": 1,
+                "format": "uri"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maintenance Url"
+          },
+          "assistant_managed": {
+            "type": "boolean",
+            "title": "Assistant Managed",
+            "default": false
+          },
+          "assistant_provider": {
+            "type": "string",
+            "enum": [
+              "openai",
+              "groq",
+              "gemini",
+              "openrouter"
+            ],
+            "title": "Assistant Provider",
+            "default": "openai"
+          },
+          "assistant_model": {
+            "type": "string",
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9_:/.-]*$",
+            "title": "Assistant Model",
             "default": ""
           },
           "features": {

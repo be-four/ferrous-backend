@@ -93,3 +93,29 @@ def test_public_trending_artist_collaborations(fixture):
         db.r.hset(db.key(base+'trackmeta'),track,json.dumps({'title':track,'artist':credits}))
     artists=c.get('/api/v1/trending').json()['artists']
     assert [(x['name'],x['starts']) for x in artists]==[('Artist A',7),('Artist B',6)]
+
+def test_control_v2_atomic_config_and_credentials(fixture,monkeypatch):
+    from cryptography.fernet import Fernet
+    from ferrous import scripts as S
+    c,db,s=fixture;h=headers(s.write_key);read=headers(s.read_key)
+    monkeypatch.setenv('FERROUS_ASSISTANT_MASTER_KEY',Fernet.generate_key().decode())
+    config='/api/v1/admin/config'
+    first=c.put(config,headers=h,json={'latest_version':'1.30.4','maintenance_enabled':True,
+        'maintenance_title':'Service pause','features':{'assistant':False,'downloads_enabled':False}})
+    assert first.status_code==200,first.text
+    old=db.r.get(db.key('config'))
+    second=c.put(config,headers=h,json={'features':{'lyrics':False},'maintenance_enabled':False})
+    assert second.status_code==200,second.text
+    assert second.json()['features']=={'assistant':False,'downloads':False,'downloads_enabled':False,
+                                       'lyrics':False,'lyrics_enabled':False}
+    assert db.r.eval(S.CONFIG_CAS,2,db.key('config'),db.key('audit'),old,'{}','{}')==0
+    assert c.get(config,headers=read).json()['latest_version']=='1.30.4'
+    assert not c.get(config,headers=read).json()['maintenance_enabled']
+    secret='not-a-real-provider-key'
+    path='/api/v1/admin/assistant/credential'
+    assert c.put(path,headers=h,json={'provider':'gemini','api_key':secret}).status_code==200
+    assert secret not in db.r.get(db.key('assistant:credential:gemini'))
+    assert c.get('/api/v1/admin/assistant/status',headers=read).json()['providers']['gemini']
+    assert all(secret not in row for row in db.r.lrange(db.key('audit'),0,-1))
+    assert c.delete(path+'?provider=gemini',headers=h).status_code==204
+    assert not db.r.exists(db.key('assistant:credential:gemini'))
