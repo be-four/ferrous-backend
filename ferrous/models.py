@@ -1,5 +1,6 @@
 from typing import Annotated, Literal
 from ipaddress import ip_address
+import unicodedata
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, HttpUrl, SecretStr, model_validator
 
@@ -38,6 +39,22 @@ class Consent(Model):
     @model_validator(mode='after')
     def valid(self):
         if self.live_listening and not self.analytics: raise ValueError('Live listening requires analytics consent')
+        return self
+
+class LiveNameConsent(Model):
+    enabled: bool
+    display_name: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=40)]|None=None
+    @model_validator(mode='after')
+    def valid(self):
+        if self.enabled:
+            if not self.display_name:
+                raise ValueError('A self-chosen display name is required')
+            # No invisible controls, bidi overrides, line breaks, or fake
+            # layout markup. Names may contain Unicode letters and marks.
+            if any(not c.isprintable() or unicodedata.category(c).startswith('C') for c in self.display_name):
+                raise ValueError('Display name contains unsupported characters')
+        elif self.display_name is not None:
+            raise ValueError('Do not send a name when revoking sharing')
         return self
 
 class Register(Model):
@@ -94,6 +111,10 @@ class Announcement(Model):
     placement: Literal['startup','home','both']='both'
     layout: Literal['hero','banner','compact']='hero'
     artwork_fit: Literal['cover','contain']='cover'
+    artwork_scale: float=Field(default=1.0,ge=1.0,le=3.0,allow_inf_nan=False)
+    artwork_offset_x: float=Field(default=0.0,ge=-1.0,le=1.0,allow_inf_nan=False)
+    artwork_offset_y: float=Field(default=0.0,ge=-1.0,le=1.0,allow_inf_nan=False)
+    palette: Literal['auto','lavender','copper','glacier','emerald','rose','gold','obsidian']='auto'
     minimum_app_version: Version='1.21.0'
     maximum_app_version: Version|None=None
     @model_validator(mode='after')

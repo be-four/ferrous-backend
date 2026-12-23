@@ -24,8 +24,22 @@ class Fake:
         if s==S.RATE:return 1
         if s==S.REGISTER:self.values[self.key(keys[0])]=args[0];return 1
         if s==S.CONSENT:
-            p=json.loads(self.values[self.key(keys[0])]);p['consent']=json.loads(args[1]);self.values[self.key(keys[0])]=json.dumps(p);return 1
-        if s==S.DELETE:self.values.pop(self.key(keys[0]),None);return 1
+            p=json.loads(self.values[self.key(keys[0])]);p['consent']=json.loads(args[1]);self.values[self.key(keys[0])]=json.dumps(p)
+            if not p['consent']['live_listening']:self.values.pop(self.key(keys[6]),None)
+            return 1
+        if s==S.DELETE:self.values.pop(self.key(keys[0]),None);self.values.pop(self.key(keys[9]),None);return 1
+        if s in (S.LIVE_NAME_SET,S.LIVE_NAME_GET,S.LIVE_NAME_DELETE):
+            raw=self.values.get(self.key(keys[0]))
+            if not raw or json.loads(raw)['digest']!=args[0]:
+                return [-1,''] if s==S.LIVE_NAME_GET else -1
+            p=json.loads(raw);k=self.key(keys[1])
+            if s==S.LIVE_NAME_DELETE:self.values.pop(k,None);return 1
+            if not (p['consent']['analytics'] and p['consent']['live_listening']):
+                return [0,''] if s==S.LIVE_NAME_GET else -2
+            if s==S.LIVE_NAME_SET:self.values[k]=args[1];return 1
+            lease=self.values.get(k)
+            return [1,lease] if lease and json.loads(lease)['expires_at']>args[1] else [0,'']
+        if s==S.PUBLISH_V21:return args[1]
         if s==S.INGEST:return [len(json.loads(args[1])),0]
         if s==S.HEARTBEAT:return 1
         if s==S.OVERVIEW:return [2,1,1,0,3,['playback_started','5']]
@@ -54,7 +68,7 @@ def event(**kw):return {'event_id':str(uuid.uuid4()),'occurred_at':int(time.time
 def track():return {'track_id':'spotify:1','artist_id':'artist:1','title':'Test song','artist':'Test artist'}
 
 def test_health_and_spec():
-    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==22
+    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==23
     f.fail=True;assert c.get('/health/ready').status_code==503
 
 def test_no_default_analytics():

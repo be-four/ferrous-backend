@@ -119,3 +119,66 @@ def test_control_v2_atomic_config_and_credentials(fixture,monkeypatch):
     assert all(secret not in row for row in db.r.lrange(db.key('audit'),0,-1))
     assert c.delete(path+'?provider=gemini',headers=h).status_code==204
     assert not db.r.exists(db.key('assistant:credential:gemini'))
+
+def test_control_v21_named_presence_real_redis(fixture):
+    c,db,s=fixture
+    p='/api/v1'
+    hread=headers(s.read_key);hlive=headers(s.live_key)
+    r=c.post(p+'/installations',json={'app_version':'1.31.4','consent':{'analytics':True,'live_listening':True}})
+    h=headers(r.json()['access_token']);uid=r.json()['installation_id']
+    track={'track_id':'track:1','artist_id':'artist:1','title':'Song','artist':'Artist'}
+    hb={'app_version':'1.31.4','sequence':1,'state':'playing','track':track}
+    assert c.post(p+'/telemetry/heartbeat',json=hb,headers=h).status_code==200
+    rows=c.get(p+'/admin/live',headers=hlive).json()['items']
+    assert len(rows)==1 and 'display_name' not in rows[0]
+    opt=c.put(p+'/me/live-name',headers=h,json={'enabled':True,'display_name':'Listener 42'})
+    assert opt.status_code==200,opt.text
+    key=db.key('live-name:'+uid)
+    ttl=db.r.ttl(key);assert 0<ttl<=900
+    assert 'Listener 42' not in db.r.get(db.key('live:'+uid))
+    assert 'Listener 42' not in db.r.get(db.key('user:'+uid))
+    assert c.get(p+'/admin/live',headers=hlive).json()['items'][0]['display_name']=='Listener 42'
+    assert c.get(p+'/admin/live',headers=hread).status_code==403
+    assert 'Listener 42' not in c.get(p+'/me/history',headers=h).text
+    assert 'Listener 42' not in c.get(p+'/admin/overview',headers=hread).text
+    assert 'Listener 42' not in c.get(p+'/bootstrap?app_version=1.31.4').text
+    # A heartbeat never renews the name lease.
+    db.r.expire(key,3)
+    c.post(p+'/telemetry/heartbeat',headers=h,json={**hb,'sequence':2})
+    assert db.r.ttl(key)<=3
+    # Physical expiry removes name even though live row remains active.
+    db.r.expire(key,1);time.sleep(1.2)
+    assert c.get(p+'/me/live-name',headers=h).json()=={'enabled':False}
+    assert 'display_name' not in c.get(p+'/admin/live',headers=hlive).json()['items'][0]
+    c.put(p+'/me/live-name',headers=h,json={'enabled':True,'display_name':'New name'})
+    assert c.delete(p+'/me/live-name',headers=h).status_code==204
+    assert not db.r.exists(key)
+    assert 'display_name' not in c.get(p+'/admin/live',headers=hlive).json()['items'][0]
+    c.put(p+'/me/live-name',headers=h,json={'enabled':True,'display_name':'Revoked'})
+    assert c.put(p+'/me/consent',headers=h,json={'analytics':True,'live_listening':False}).status_code==200
+    assert not db.r.exists(key)
+    assert c.get(p+'/admin/live',headers=hlive).json()['items']==[]
+    c.put(p+'/me/consent',headers=h,json={'analytics':True,'live_listening':True})
+    assert c.get(p+'/me/live-name',headers=h).json()=={'enabled':False}
+    c.put(p+'/me/live-name',headers=h,json={'enabled':True,'display_name':'Removed'})
+    assert c.delete(p+'/me',headers=h).status_code==204
+    assert not db.r.exists(key)
+
+def test_control_v21_campaign_transform_legacy_merge(fixture):
+    c,db,s=fixture
+    path='/api/v1/admin/announcements/'+str(uuid.uuid4());h=headers(s.write_key)
+    now=int(time.time());base={'title':'Old','body':'News','starts_at':now-1,'ends_at':now+600}
+    # Existing pre-v2.1 records gain defaults on read without mutation.
+    legacy_id=str(uuid.uuid4())
+    db.r.hset(db.key('announcements'),legacy_id,json.dumps({**base,'enabled':True,'priority':0}))
+    boot=c.get('/api/v1/bootstrap?app_version=1.31.4').json()['announcements']
+    old=next(x for x in boot if x['id']==legacy_id)
+    assert (old['artwork_scale'],old['artwork_offset_x'],old['artwork_offset_y'],old['palette'])==(1.0,0.0,0.0,'auto')
+    v={**base,'title':'New','artwork_scale':2.2,'artwork_offset_x':-.6,'artwork_offset_y':.7,'palette':'rose'}
+    r=c.put(path,headers=h,json=v);assert r.status_code==200,r.text
+    # Edits from older controllers omit new fields but must retain the art treatment.
+    r=c.put(path,headers=h,json={**base,'title':'Legacy editor'})
+    assert r.status_code==200,r.text
+    for k in ('artwork_scale','artwork_offset_x','artwork_offset_y','palette'):assert r.json()[k]==v[k]
+    r=c.put(path,headers=h,json={**base,'title':'Reset','artwork_scale':1.0,'artwork_offset_x':0,'artwork_offset_y':0,'palette':'auto'})
+    assert r.status_code==200 and r.json()['artwork_scale']==1.0 and r.json()['palette']=='auto'

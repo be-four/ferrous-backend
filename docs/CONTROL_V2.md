@@ -96,3 +96,44 @@ actual model availability and cost need a staging test with an authorized key.
    and managed-chat behavior. Use a real key only in authorized staging, not synthetic tests.
 5. Production rollout preserves current active config. Never turn maintenance on as
    part of deployment; operator must deliberately do that in Control Studio.
+
+## Control Studio 2.1 — artwork transforms and voluntary live display name
+
+Announcement JSON now also includes `artwork_scale` (finite number 1.0–3.0, default 1),
+`artwork_offset_x` and `artwork_offset_y` (finite normalized numbers -1 to +1, default
+0), and `palette` (auto/lavender/copper/glacier/emerald/rose/gold/obsidian, default
+auto). Existing records read with defaults without a data migration. Older controllers
+omitting these fields during an edit retain the existing values atomically. To reset,
+write the defaults explicitly. This is presentation metadata; the server does not
+fetch or process artwork.
+
+Live names are separate from the existing opt-in live-listening feature. A compatible
+client shows a separate explanation and asks the listener to type or explicitly confirm
+a display name before sending it. A display name is self-chosen, **not verified identity**;
+do not automatically use profile names, onboarding data, contact details, or device
+identity. Registration, playback and analytics remain anonymous by default.
+
+Authenticated installation-only endpoints:
+- GET /api/v1/me/live-name returns {enabled:false} or
+  {enabled:true,display_name:"...",expires_at:unix_seconds}.
+- PUT /api/v1/me/live-name body {enabled:true,display_name:"..."} explicitly enables
+  a 15-minute lease. A max 40-character printable display name and existing analytics
+  **and** live-listening consent are required. The endpoint never enables those consents.
+- PUT with {enabled:false} or DELETE /api/v1/me/live-name revokes immediately. Revocation
+  is accepted even if those parent consents are off. Revoking live-listening/analytics
+  consent or deleting the installation removes the separate lease atomically.
+- Heartbeats never send or renew display names. Lease expiry removes the name even if
+  listening remains live. Clients may offer a new explicit share action; never refresh
+  automatically. Cloud tracks still have their existing 120-second active-live lease.
+- GET /api/v1/admin/live (existing LIVE scope only) has the existing list shape; each
+  item may contain optional display_name if the listener has a currently valid explicit
+  name lease. No extra history is exposed. Read scope, public endpoints or other
+  installation tokens cannot read somebody else's name. Use text-only escaping/rendering.
+
+Display names exist only in expiring separate Redis keys; they are not added to
+installation profiles, heartbeat payloads, listening history, counters, audit or
+operational logs. Do not archive/export names from the dashboard. Ensure managed Redis
+snapshot retention is consistent with this short-lived data policy; physical backups,
+if enabled, are subject to administrator retention and deletion controls. Revocation
+cannot retract a name previously seen by an authorized live operator. Explain this
+before consent and display anonymous data where the lease is absent/expired.

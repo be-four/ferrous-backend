@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ferrous Cloud",
-    "version": "2.0.0"
+    "version": "2.1.0"
   },
   "paths": {
     "/": {
@@ -156,6 +156,80 @@
                 }
               }
             }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/me/live-name": {
+      "get": {
+        "summary": "Get Live Name",
+        "operationId": "get_live_name_api_v1_me_live_name_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Put Live Name",
+        "operationId": "put_live_name_api_v1_me_live_name_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiveNameConsent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete Live Name",
+        "operationId": "delete_live_name_api_v1_me_live_name_delete",
+        "responses": {
+          "204": {
+            "description": "Successful Response"
           }
         },
         "security": [
@@ -1043,6 +1117,42 @@
             "title": "Artwork Fit",
             "default": "cover"
           },
+          "artwork_scale": {
+            "type": "number",
+            "maximum": 3.0,
+            "minimum": 1.0,
+            "title": "Artwork Scale",
+            "default": 1.0
+          },
+          "artwork_offset_x": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": -1.0,
+            "title": "Artwork Offset X",
+            "default": 0.0
+          },
+          "artwork_offset_y": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": -1.0,
+            "title": "Artwork Offset Y",
+            "default": 0.0
+          },
+          "palette": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "lavender",
+              "copper",
+              "glacier",
+              "emerald",
+              "rose",
+              "gold",
+              "obsidian"
+            ],
+            "title": "Palette",
+            "default": "auto"
+          },
           "minimum_app_version": {
             "type": "string",
             "pattern": "^\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}$",
@@ -1325,6 +1435,33 @@
           "state"
         ],
         "title": "Heartbeat"
+      },
+      "LiveNameConsent": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 40,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "title": "LiveNameConsent"
       },
       "Register": {
         "properties": {

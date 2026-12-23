@@ -12,12 +12,14 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import ValidationError
 from .config import Settings
 from .store import RedisStore, StoreError
-from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent
 from . import scripts as S
 from . import diagnostics, assistant
 
 log=logging.getLogger('ferrous')
 TTL=90*86400
+LIVE_NAME_TTL=900
+ARTWORK_DEFAULTS={'artwork_scale':1.0,'artwork_offset_x':0.0,'artwork_offset_y':0.0,'palette':'auto'}
 PREFIX='/api/v1'
 bearer=HTTPBearer(auto_error=False)
 
@@ -44,7 +46,7 @@ def create_app(settings=None,store=None):
     async def lifespan(app):
         yield
         if store is None: await app.state.store.close()
-    app=FastAPI(title='Ferrous Cloud',version='2.0.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app=FastAPI(title='Ferrous Cloud',version='2.1.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
     app.state.store=store or RedisStore(settings)
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
@@ -85,9 +87,9 @@ def create_app(settings=None,store=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat'):
+        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name'):
             # FastAPI validation normally echoes input; never echo keys or prompts.
-            return JSONResponse({'detail':'Invalid Assistant request'},422)
+            return JSONResponse({'detail':'Invalid private request'},422)
         return await request_validation_exception_handler(request,exc)
 
     @app.exception_handler(StoreError)
@@ -194,15 +196,44 @@ def create_app(settings=None,store=None):
     @app.put(PREFIX+'/me/consent')
     async def consent(body:Consent,u=Depends(user)):
         uid,h,_=u
-        n=await db.script(S.CONSENT,['user:'+uid,'history:'+uid,'live:'+uid,'active','live_index','playing'],h,dump(body.model_dump()),uid)
+        n=await db.script(S.CONSENT,['user:'+uid,'history:'+uid,'live:'+uid,'active','live_index','playing','live-name:'+uid],h,dump(body.model_dump()),uid)
         if not n: raise HTTPException(401,'Installation expired')
         return body
 
     @app.delete(PREFIX+'/me',status_code=204)
     async def delete(u=Depends(user)):
         uid,h,_=u
-        n=await db.script(S.DELETE,['user:'+uid,'history:'+uid,'live:'+uid,'dedupe:'+uid,'active','live_index','installations','playing','seq:'+uid],h,uid)
+        n=await db.script(S.DELETE,['user:'+uid,'history:'+uid,'live:'+uid,'dedupe:'+uid,'active','live_index','installations','playing','seq:'+uid,'live-name:'+uid],h,uid)
         if not n: raise HTTPException(401,'Installation expired')
+        return Response(status_code=204)
+
+    @app.get(PREFIX+'/me/live-name')
+    async def get_live_name(u=Depends(user)):
+        uid,h,_=u
+        code,raw=await db.script(S.LIVE_NAME_GET,['user:'+uid,'live-name:'+uid],h,clock())
+        ensure_result(code)
+        return {'enabled':True,**obj(raw)} if code==1 else {'enabled':False}
+
+    async def revoke_live_name(uid,h):
+        ensure_result(await db.script(S.LIVE_NAME_DELETE,['user:'+uid,'live-name:'+uid],h))
+
+    @app.put(PREFIX+'/me/live-name')
+    async def put_live_name(body:LiveNameConsent,u=Depends(user)):
+        uid,h,_=u
+        if not body.enabled:
+            await revoke_live_name(uid,h)
+            return {'enabled':False}
+        await limit('live-name:'+uid,5,60)
+        data={'display_name':body.display_name,'expires_at':clock()+LIVE_NAME_TTL}
+        code=await db.script(S.LIVE_NAME_SET,['user:'+uid,'live-name:'+uid],h,dump(data),LIVE_NAME_TTL)
+        if code==-2: raise HTTPException(403,'Live listening consent required before named sharing')
+        ensure_result(code)
+        return {'enabled':True,**data}
+
+    @app.delete(PREFIX+'/me/live-name',status_code=204)
+    async def delete_live_name(u=Depends(user)):
+        uid,h,_=u
+        await revoke_live_name(uid,h)
         return Response(status_code=204)
 
     @app.get(PREFIX+'/me/history')
@@ -253,7 +284,7 @@ def create_app(settings=None,store=None):
         await public_limit(request,'bootstrap',120)
         now=clock(); config=await load_config()
         raw_ann=await db.command('HGETALL',db.key('announcements'))
-        announcements=[{'id':k,**obj(v)} for k,v in mapping(raw_ann).items()] if config.features.get('announcements',True) else []
+        announcements=[{'id':k,**ARTWORK_DEFAULTS,**obj(v)} for k,v in mapping(raw_ann).items()] if config.features.get('announcements',True) else []
         announcements=[a for a in announcements if a['enabled'] and a['starts_at']<=now<a['ends_at']]
         v=lambda s:tuple(map(int,s.split('.')))
         version=v(app_version)
@@ -286,7 +317,15 @@ def create_app(settings=None,store=None):
     @app.get(PREFIX+'/admin/live',dependencies=[Depends(live)])
     async def live_rows(offset:int=Query(0,ge=0,le=10000),limit_rows:int=Query(50,ge=1,le=100)):
         rows=await db.script(S.LIVE,['live_index'],clock(),offset,limit_rows,settings.namespace)
-        return {'items':[{'installation_id':uid,**obj(raw)} for uid,raw in rows],'offset':offset,'next_offset':offset+len(rows) if len(rows)==limit_rows else None}
+        items=[]
+        for uid,raw,name in rows:
+            item={'installation_id':uid,**obj(raw)}
+            # A name can only come from the separate expiring lease, never from
+            # heartbeat payloads or installation metadata.
+            item.pop('display_name',None)
+            if name: item['display_name']=name
+            items.append(item)
+        return {'items':items,'offset':offset,'next_offset':offset+len(rows) if len(rows)==limit_rows else None}
 
     @app.get(PREFIX+'/admin/trending',dependencies=[Depends(read)])
     async def trending(kind:Literal['tracks','artists']='artists',window:Literal['day','week','month']='day',limit_rows:int=Query(20,ge=1,le=100)):
@@ -302,16 +341,18 @@ def create_app(settings=None,store=None):
         return {'timezone':'UTC','days':[{'date':k.split(':')[1],**{a:int(b) for a,b in mapping(row).items()}} for k,row in zip(keys,rows)]}
 
     @app.get(PREFIX+'/admin/announcements',dependencies=[Depends(read)])
-    async def all_ann(): return {'items':[{'id':k,**obj(v)} for k,v in mapping(await db.command('HGETALL',db.key('announcements'))).items()]}
+    async def all_ann(): return {'items':[{'id':k,**ARTWORK_DEFAULTS,**obj(v)} for k,v in mapping(await db.command('HGETALL',db.key('announcements'))).items()]}
 
     def audit(action,target): return dump({'time':clock(),'scope':'write','action':action,'target':target})
 
     @app.put(PREFIX+'/admin/announcements/{announcement_id}',dependencies=[Depends(write)])
     async def publish(announcement_id:UUID,body:Announcement):
         aid=str(announcement_id)
-        n=await db.script(S.PUBLISH,['announcements','audit'],aid,dump(body.model_dump(mode='json')),audit('announcement.upsert',aid))
+        omitted=[k for k in ARTWORK_DEFAULTS if k not in body.model_fields_set]
+        n=await db.script(S.PUBLISH_V21,['announcements','audit'],aid,dump(body.model_dump(mode='json')),
+                          audit('announcement.upsert',aid),dump(omitted))
         if not n: raise HTTPException(409,'Campaign limit reached; remove old announcements')
-        return {'id':aid,**body.model_dump(mode='json')}
+        return {'id':aid,**obj(n)}
 
     @app.delete(PREFIX+'/admin/announcements/{announcement_id}',status_code=204,dependencies=[Depends(write)])
     async def unpublish(announcement_id:UUID):
