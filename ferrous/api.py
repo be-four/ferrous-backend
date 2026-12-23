@@ -12,7 +12,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import ValidationError
 from .config import Settings
 from .store import RedisStore, StoreError
-from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim, AvatarPrompt
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim, AvatarPrompt, MembershipGrant, RoomCreate, RoomQueue
 from . import scripts as S
 from . import diagnostics, assistant, avatar
 
@@ -46,7 +46,7 @@ def create_app(settings=None,store=None):
     async def lifespan(app):
         yield
         if store is None: await app.state.store.close()
-    app=FastAPI(title='Ferrous Cloud',version='2.3.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app=FastAPI(title='Ferrous Cloud',version='2.4.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
     app.state.store=store or RedisStore(settings)
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
@@ -87,7 +87,7 @@ def create_app(settings=None,store=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim',PREFIX+'/avatar/generate'):
+        if request.url.path.startswith((PREFIX+'/admin/membership/',PREFIX+'/rooms')) or request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim',PREFIX+'/avatar/generate'):
             # FastAPI validation normally echoes input; never echo keys or prompts.
             return JSONResponse({'detail':'Invalid private request'},422)
         return await request_validation_exception_handler(request,exc)
@@ -290,6 +290,85 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
 <code>{code}</code><p><a href="ferrous://invite/{code}">Open in Ferrous</a></p><p><a href="https://ferrous-music.vercel.app/" rel="noreferrer">Open official Ferrous website</a></p>
 <small>Redeeming is voluntary. A successful redemption counts as a contribution for the inviter. Visiting this page or downloading alone does not count.</small></main></html>''',headers={'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",'X-Robots-Tag':'noindex, nofollow'})
 
+    def membership_response(p):
+        age=max(0,clock()-int(p['created_at']))
+        count=int(p.get('referral_contributions',0))
+        earned=max(t for t,(years,referrals) in enumerate(zip((0,1,2,3,5,7),(0,1,5,10,25,50)))
+                   if age>=years*31536000 or count>=referrals)
+        granted=int(p.get('membership_grant',0))
+        return {'code':p['referral_code'],'earned_tier':earned,'granted_tier':granted,'tier':max(earned,granted),
+                'contributions':count,'member_since':int(p['created_at'])}
+
+    @app.get(PREFIX+'/me/membership')
+    async def membership(u=Depends(user)):
+        uid,h,_=u
+        await limit('membership:'+uid,20)
+        return membership_response(await referral_profile(uid,h))
+
+    def normalized_code(code,length):
+        if not code.isascii() or not re.fullmatch(r'[A-Z2-7]{'+str(length)+r'}',code.upper(),flags=re.ASCII):
+            raise HTTPException(422,'Invalid code format')
+        return code.upper()
+
+    async def admin_membership(code,grant=None):
+        code=normalized_code(code,16)
+        raw=await db.script(S.MEMBERSHIP_ADMIN,['referral-code:'+code,'audit'],settings.namespace,code,
+              '' if grant is None else str(grant),
+              dump({'time':clock(),'scope':'write','action':'membership.grant','target':'tier:'+str(grant)}))
+        if not raw: raise HTTPException(404,'Member code not found')
+        return membership_response(obj(raw))
+
+    @app.get(PREFIX+'/admin/membership/{code}',dependencies=[Depends(read)])
+    async def membership_lookup(code:str):
+        return await admin_membership(code)
+
+    @app.put(PREFIX+'/admin/membership/{code}',dependencies=[Depends(write)])
+    async def membership_grant(code:str,body:MembershipGrant):
+        return await admin_membership(code,body.tier)
+
+    def room_response(r,uid):
+        return {'code':r['code'],'title':r['title'],'host':r['host']==uid,
+                'queue':r['queue'] or [],'expires_at':r['expires_at'],'member_count':len(r['members'])}
+
+    async def room_operation(u,mode,code,payload=''):
+        uid,h,_=u
+        if mode!='leave': available(await load_config(),'rooms')
+        await limit('room:'+mode+':'+uid,20 if mode=='get' else 5)
+        result,raw=await db.script(S.ROOM,['user:'+uid,'room:'+code,'room-member:'+uid],
+                    h,uid,mode,code,settings.namespace,clock(),payload)
+        if result==-1: raise HTTPException(401,'Installation expired')
+        if result==-2: raise HTTPException(403,'Required room entitlement or host authority missing')
+        if result==-3: raise HTTPException(409,'Leave your current room first')
+        if result==-4: raise HTTPException(404,'Room unavailable or membership required')
+        if result==-5: raise HTTPException(409,'Room is full')
+        if result==0: return None
+        if mode=='leave': return Response(status_code=204)
+        return room_response(obj(raw),uid)
+
+    @app.post(PREFIX+'/rooms',status_code=201)
+    async def create_room(body:RoomCreate,u=Depends(user)):
+        for _ in range(3):
+            code=base64.b32encode(secrets.token_bytes(8)).decode('ascii')[:12]
+            result=await room_operation(u,'create',code,body.title)
+            if result: return result
+        raise HTTPException(503,'Room service temporarily unavailable')
+
+    @app.post(PREFIX+'/rooms/{code}/join')
+    async def join_room(code:str,u=Depends(user)):
+        return await room_operation(u,'join',normalized_code(code,12))
+
+    @app.get(PREFIX+'/rooms/{code}')
+    async def get_room(code:str,u=Depends(user)):
+        return await room_operation(u,'get',normalized_code(code,12))
+
+    @app.put(PREFIX+'/rooms/{code}/queue')
+    async def update_room_queue(code:str,body:RoomQueue,u=Depends(user)):
+        return await room_operation(u,'queue',normalized_code(code,12),dump([x.model_dump() for x in body.queue]))
+
+    @app.delete(PREFIX+'/rooms/{code}/membership',status_code=204)
+    async def leave_room(code:str,u=Depends(user)):
+        return await room_operation(u,'leave',normalized_code(code,12))
+
     @app.get(PREFIX+'/me/history')
     async def history(u=Depends(user),limit_rows:int=Query(50,ge=1,le=200)):
         uid,_,p=u
@@ -344,8 +423,8 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
         await public_limit(request,'avatar-minute',2)
         await public_limit(request,'avatar-day',10,86400)
         await limit('avatar-global-day',100,86400)
-        kind,data=await avatar.request_avatar(body.prompt,key)
-        return Response(content=data,media_type=kind)
+        kind,data,provider=await avatar.generate_avatar(body.prompt,key,lambda: limit('avatar-classic-global',1,60))
+        return Response(content=data,media_type=kind,headers={'X-Ferrous-Avatar-Provider':provider})
 
     @app.get(PREFIX+'/bootstrap')
     async def bootstrap(request:Request,app_version:str=Query(pattern=r'^\d{1,5}\.\d{1,5}\.\d{1,5}$')):

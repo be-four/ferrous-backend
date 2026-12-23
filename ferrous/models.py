@@ -194,3 +194,25 @@ class AssistantChat(Model):
         if self.messages[-1].role!='user':
             raise ValueError('Last message must be from the user')
         return self
+
+class MembershipGrant(Model):
+    tier: Annotated[int, Field(strict=True,ge=0,le=5)]
+
+class RoomCreate(Model):
+    title: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=80)]='Ferrous listening room'
+    @model_validator(mode='after')
+    def clean(self):
+        if any(not c.isprintable() for c in self.title): raise ValueError('Invalid room title')
+        return self
+
+class RoomTrack(Model):
+    track_id: ID
+    title: Label
+    artist: Label
+    @model_validator(mode='after')
+    def clean(self):
+        if any(not c.isprintable() for c in self.title+self.artist): raise ValueError('Invalid catalog metadata')
+        return self
+
+class RoomQueue(Model):
+    queue: list[RoomTrack]=Field(max_length=30)

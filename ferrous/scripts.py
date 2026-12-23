@@ -4,7 +4,7 @@ REGISTER='''if redis.call('EXISTS',KEYS[1])==1 then return 0 end; redis.call('SE
 # Each installation has a random bearer secret; check it again atomically before writes.
 AUTH='''local raw=redis.call('GET',KEYS[1]); if not raw then return false end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return false end; return raw'''
 CONSENT='''local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return 0 end; p.consent=cjson.decode(ARGV[2]); redis.call('SET',KEYS[1],cjson.encode(p),'KEEPTTL'); if not p.consent.analytics then redis.call('DEL',KEYS[2],KEYS[3]); redis.call('ZREM',KEYS[4],ARGV[3]); redis.call('ZREM',KEYS[6],ARGV[3]); end; if not p.consent.live_listening then redis.call('DEL',KEYS[3],KEYS[7]); redis.call('ZREM',KEYS[5],ARGV[3]); end; return 1'''
-DELETE='''local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return 0 end; if p.referral_code then redis.call('DEL',ARGV[3]..':referral-code:'..p.referral_code) end; redis.call('DEL',KEYS[1],KEYS[2],KEYS[3],KEYS[4],KEYS[9],KEYS[10]); for i=5,8 do redis.call('ZREM',KEYS[i],ARGV[2]) end; return 1'''
+DELETE='''local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return 0 end; if p.referral_code then redis.call('DEL',ARGV[3]..':referral-code:'..p.referral_code) end; local memberkey=ARGV[3]..':room-member:'..ARGV[2]; local code=redis.call('GET',memberkey); if code then local rk=ARGV[3]..':room:'..code; local rr=redis.call('GET',rk); if rr then local r=cjson.decode(rr); if r.host==ARGV[2] then for uid,_ in pairs(r.members) do local mk=ARGV[3]..':room-member:'..uid; if redis.call('GET',mk)==code then redis.call('DEL',mk) end end; redis.call('DEL',rk) else r.members[ARGV[2]]=nil; redis.call('SET',rk,cjson.encode(r),'KEEPTTL') end end; redis.call('DEL',memberkey) end; redis.call('DEL',KEYS[1],KEYS[2],KEYS[3],KEYS[4],KEYS[9],KEYS[10]); for i=5,8 do redis.call('ZREM',KEYS[i],ARGV[2]) end; return 1'''
 HEARTBEAT='''local raw=redis.call('GET',KEYS[1]); if not raw then return -1 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return -1 end; if not p.consent.analytics then return -2 end; local h=cjson.decode(ARGV[2]); local old=tonumber(redis.call('GET',KEYS[2]) or '-1'); if h.sequence<=old then return 0 end; redis.call('SET',KEYS[2],h.sequence,'EX',ARGV[5]); redis.call('EXPIRE',KEYS[1],ARGV[5]); if p.referral_code then redis.call('EXPIRE',ARGV[7]..':referral-code:'..p.referral_code,ARGV[5]) end; redis.call('ZADD',KEYS[6],ARGV[6],ARGV[3]); if h.state=='offline' then redis.call('ZREM',KEYS[3],ARGV[3]); else redis.call('ZADD',KEYS[3],ARGV[4],ARGV[3]); end; if h.state=='playing' then redis.call('ZADD',KEYS[7],ARGV[4],ARGV[3]) else redis.call('ZREM',KEYS[7],ARGV[3]) end; if h.state=='playing' and p.consent.live_listening and h.track then redis.call('SET',KEYS[5],ARGV[2],'EX',120); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[3]); else redis.call('DEL',KEYS[5]); redis.call('ZREM',KEYS[4],ARGV[3]); end; return 1'''
 # Event IDs are held in a per-installation sorted set for a seven-day retry window.
 # Aggregate counters contain no installation identifiers. Track titles are client supplied.
@@ -159,3 +159,77 @@ p.referral_claimed=true
 redis.call('SET',inviter_key,cjson.encode(inviter),'KEEPTTL')
 redis.call('SET',KEYS[1],cjson.encode(p),'KEEPTTL')
 return {1,cjson.encode(p)}"""
+
+# Shared entitlement formula, evaluated inside Redis for privileged writes.
+TIER_LUA="""local function tier(p,now)
+ local years={0,1,2,3,5,7}; local referrals={0,1,5,10,25,50}; local earned=0
+ local age=math.max(0,now-tonumber(p.created_at))
+ local n=tonumber(p.referral_contributions or 0)
+ for i=2,6 do if age>=years[i]*31536000 or n>=referrals[i] then earned=i-1 end end
+ return math.max(earned,tonumber(p.membership_grant or 0))
+end
+"""
+MEMBERSHIP_ADMIN="""local owner=redis.call('GET',KEYS[1])
+if not owner then return false end
+local k=ARGV[1]..':user:'..owner
+local raw=redis.call('GET',k)
+if not raw then return false end
+local p=cjson.decode(raw)
+if p.referral_code~=ARGV[2] then return false end
+if ARGV[3]~='' then
+ p.membership_grant=tonumber(ARGV[3])
+ raw=cjson.encode(p); redis.call('SET',k,raw,'KEEPTTL')
+ redis.call('LPUSH',KEYS[2],ARGV[4]); redis.call('LTRIM',KEYS[2],0,999)
+end
+return raw"""
+# Rooms are private, opt-in, fixed lifetime, with no exposed installation IDs.
+# Each account may be in one room. Only host mutates queue. Deletion and grant
+# loss prevent future room mutations; account deletion also removes membership.
+ROOM=TIER_LUA+"""local raw=redis.call('GET',KEYS[1])
+if not raw then return {-1,''} end
+local p=cjson.decode(raw)
+if p.digest~=ARGV[1] then return {-1,''} end
+local uid=ARGV[2]; local mode=ARGV[3]; local code=ARGV[4]; local ns=ARGV[5]
+local now=tonumber(ARGV[6]); local link=redis.call('GET',KEYS[3])
+local roomraw=redis.call('GET',KEYS[2])
+if mode=='create' then
+ if tier(p,now)<4 then return {-2,''} end
+ if link and redis.call('EXISTS',ns..':room:'..link)==1 then return {-3,''} end
+ if roomraw then return {0,''} end
+ local r={code=code,title=ARGV[7],host=uid,members={[uid]=true},queue={},expires_at=now+7200}
+ local data=cjson.encode(r)
+ redis.call('SET',KEYS[2],data,'EX',7200); redis.call('SET',KEYS[3],code,'EX',7200)
+ return {1,data}
+end
+if not roomraw then return {-4,''} end
+local r=cjson.decode(roomraw)
+if r.expires_at<=now then return {-4,''} end
+if mode=='leave' then
+ if not r.members[uid] then return {-4,''} end
+ if r.host==uid then
+  for member,_ in pairs(r.members) do
+   local k=ns..':room-member:'..member
+   if redis.call('GET',k)==code then redis.call('DEL',k) end
+  end
+  redis.call('DEL',KEYS[2])
+ else
+  r.members[uid]=nil; redis.call('SET',KEYS[2],cjson.encode(r),'KEEPTTL')
+  if link==code then redis.call('DEL',KEYS[3]) end
+ end
+ return {1,''}
+end
+local hostraw=redis.call('GET',ns..':user:'..r.host)
+if not hostraw or tier(cjson.decode(hostraw),now)<4 then return {-4,''} end
+if mode=='join' then
+ if link and link~=code and redis.call('EXISTS',ns..':room:'..link)==1 then return {-3,''} end
+ local n=0
+ for member,_ in pairs(r.members) do n=n+1 end
+ if not r.members[uid] and n>=20 then return {-5,''} end
+ r.members[uid]=true; redis.call('SET',KEYS[2],cjson.encode(r),'KEEPTTL')
+ redis.call('SET',KEYS[3],code,'EX',math.max(1,r.expires_at-now))
+elseif not r.members[uid] then return {-4,''}
+elseif mode=='queue' then
+ if r.host~=uid then return {-2,''} end
+ r.queue=cjson.decode(ARGV[7]); redis.call('SET',KEYS[2],cjson.encode(r),'KEEPTTL')
+end
+return {1,cjson.encode(r)}"""

@@ -261,3 +261,60 @@ def test_avatar_rate_and_maintenance(fixture,monkeypatch):
     assert c.put('/api/v1/admin/config',headers=headers(s.write_key),json={'features':{'avatar':True},'maintenance_enabled':True}).status_code==200
     assert c.post(p,json={'prompt':'e'}).status_code==503
     assert calls==['a','b']
+
+def test_membership_grant_auth_and_rooms(fixture):
+    c,db,s=fixture
+    def reg():
+        r=c.post('/api/v1/installations',json={'app_version':'1.31.6'})
+        assert r.status_code==201,r.text
+        return headers(r.json()['access_token']),r.json()['installation_id']
+    a,aid=reg();b,bid=reg();d,did=reg()
+    path='/api/v1/me/membership'
+    p=c.get(path,headers=a).json()
+    assert p['tier']==0 and p['earned_tier']==0 and p['granted_tier']==0 and p['contributions']==0
+    assert aid not in json.dumps(p)
+    code=p['code'];admin='/api/v1/admin/membership/'+code
+    read,write=headers(s.read_key),headers(s.write_key)
+    assert c.get(admin,headers=a).status_code==403
+    assert c.put(admin,headers=read,json={'tier':4}).status_code==403
+    assert c.get(admin,headers=read).json()==p
+    assert c.get('/api/v1/admin/membership/AAAAAAAAAAAAAAAA',headers=read).status_code==404
+    assert c.put(admin,headers=write,json={'tier':6}).status_code==422
+    assert c.post('/api/v1/rooms',headers=a,json={}).status_code==403
+    assert c.put(admin,headers=write,json={'tier':4}).json()['tier']==4
+    assert c.get(path,headers=a).json()['tier']==4
+    room=c.post('/api/v1/rooms',headers=a,json={'title':'Private listening room'})
+    assert room.status_code==201,room.text
+    data=room.json();assert data['host'] and data['queue']==[] and data['member_count']==1 and aid not in room.text
+    r='/api/v1/rooms/'+data['code']
+    assert c.get(r,headers=b).status_code==404
+    assert c.post(r+'/join',headers=b,json={}).json()['member_count']==2
+    assert c.get(r,headers=b).json()['host'] is False
+    assert c.get(r,headers=d).status_code==404
+    queue={'queue':[{'track_id':'spotify:track','title':'Song','artist':'Artist'}]}
+    assert c.put(r+'/queue',headers=b,json=queue).status_code==403
+    assert c.put(r+'/queue',headers=a,json=queue).json()['queue']==queue['queue']
+    assert c.get(r,headers=b).json()['queue']==queue['queue']
+    assert c.post('/api/v1/rooms',headers=a,json={}).status_code==409
+    assert c.delete(r+'/membership',headers=b).status_code==204
+    assert c.get(r,headers=b).status_code==404
+    assert c.post(r+'/join',headers=b,json={}).status_code==200
+    assert c.delete('/api/v1/me',headers=b).status_code==204
+    assert c.get(r,headers=a).json()['member_count']==1
+    assert c.put(admin,headers=write,json={'tier':0}).json()['tier']==0
+    assert c.get(r,headers=a).status_code==404
+    assert c.delete(r+'/membership',headers=a).status_code==204
+    assert not db.r.exists(db.key('room:'+data['code']))
+    # Earned rank can't be lowered by admin.
+    profile=json.loads(db.r.get(db.key('user:'+aid)));profile['referral_contributions']=25
+    db.r.set(db.key('user:'+aid),json.dumps(profile),keepttl=True)
+    assert c.put(admin,headers=write,json={'tier':1}).json()['tier']==4
+    assert c.get(path,headers=a).json()['earned_tier']==4
+    assert c.put(admin,headers=write,json={'tier':0}).json()['tier']==4
+    # Host deletion removes the room and guest membership immediately.
+    data=c.post('/api/v1/rooms',headers=a,json={}).json();r='/api/v1/rooms/'+data['code']
+    assert c.post(r+'/join',headers=d,json={}).status_code==200
+    assert c.delete('/api/v1/me',headers=a).status_code==204
+    assert c.get(r,headers=d).status_code==404
+    assert not db.r.exists(db.key('room-member:'+did))
+    assert c.get(admin,headers=read).status_code==404

@@ -9,6 +9,10 @@ from fastapi import HTTPException
 
 ENDPOINT = 'https://gen.pollinations.ai/image/'
 MODEL = 'black-forest-labs/flux.1-schnell'
+CLASSIC = 'https://image.pollinations.ai/prompt/'
+
+class TemporaryAvatarError(HTTPException):
+    pass
 MAX_BYTES = 2_500_000
 # HTTPX logs complete request URLs at INFO; here the user prompt is in the path.
 # Suppress URL-level HTTP client logs, including wire-level header debug logs.
@@ -34,24 +38,29 @@ def valid_image(kind, data):
                 and int.from_bytes(data[4:8],'little') + 8 == len(data))
     return False
 
-async def request_avatar(prompt, key):
+async def _request_avatar(prompt,key,classic=False):
     # Prefix keeps the path segment from ever being '.' or '..'; percent encode
     # all user punctuation, including slash, anchor, query and percent.
     encoded = quote('Square profile avatar, '+prompt, safe='')
-    url = ENDPOINT+encoded
-    headers={'Authorization':'Bearer '+key,'Accept':'image/jpeg, image/png, image/webp',
-             'Accept-Encoding':'identity'}
+    url = (CLASSIC if classic else ENDPOINT)+encoded
+    headers={'Accept':'image/jpeg, image/png, image/webp','Accept-Encoding':'identity'}
+    params={'width':'512','height':'512'}
+    if not classic:
+        headers['Authorization']='Bearer '+key
+        params['model']=MODEL
     try:
-        async with asyncio.timeout(35), httpx.AsyncClient(
-                timeout=httpx.Timeout(30,connect=5),follow_redirects=False,trust_env=False) as client:
-            async with client.stream('GET',url,params={'model':MODEL,'width':'512','height':'512'},
+        async with asyncio.timeout(15 if classic else 25), httpx.AsyncClient(
+                timeout=httpx.Timeout(12 if classic else 22,connect=5),follow_redirects=False,trust_env=False) as client:
+            async with client.stream('GET',url,params=params,
                                      headers=headers) as response:
+                if response.headers.get('x-error-type'):
+                    raise HTTPException(502,'Image provider rejected response')
                 if response.status_code in (400,422):
                     raise HTTPException(400,'Image provider rejected this prompt')
-                if response.status_code in (402,429,503):
-                    raise HTTPException(503,'Image provider temporarily unavailable',
+                if response.status_code in (402,429,502,503,504):
+                    raise TemporaryAvatarError(503,'Image provider temporarily unavailable',
                                         headers={'Retry-After':'60'})
-                if response.status_code!=200 or response.headers.get('x-error-type'):
+                if response.status_code!=200:
                     raise HTTPException(502,'Image provider request failed')
                 kind=response.headers.get('content-type','').split(';',1)[0].strip().lower()
                 declared=response.headers.get('content-length')
@@ -70,7 +79,29 @@ async def request_avatar(prompt, key):
         return kind,data
     except HTTPException:
         raise
-    except (httpx.HTTPError,TimeoutError,ValueError,UnicodeError):
+    except (httpx.HTTPError,TimeoutError):
         # Do not attach upstream exception strings or cause, since they may
         # include a private prompt, upstream URL or credential.
+        raise TemporaryAvatarError(502,'Image provider unavailable',headers={'Retry-After':'60'}) from None
+    except (ValueError,UnicodeError):
         raise HTTPException(502,'Image provider unavailable') from None
+
+async def request_avatar(prompt,key):
+    return await _request_avatar(prompt,key)
+
+async def generate_avatar(prompt,key,fallback_gate=None):
+    """Use at most one documented keyless Classic fallback on availability
+    failures. Never retry policy/authorization errors or bad image data."""
+    try:
+        kind,data=await request_avatar(prompt,key)
+        return kind,data,'managed'
+    except TemporaryAvatarError:
+        try:
+            if fallback_gate is not None: await fallback_gate()
+            kind,data=await _request_avatar(prompt,None,classic=True)
+            return kind,data,'classic'
+        except HTTPException as exc:
+            if exc.status_code==400:
+                raise
+            raise HTTPException(503,'Image generation temporarily unavailable',
+                                headers={'Retry-After':'60','X-Ferrous-Error':'avatar_temporarily_unavailable'}) from None

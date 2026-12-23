@@ -69,3 +69,25 @@ def test_fixed_provider_and_bounded_sanitized_response(monkeypatch,status,header
         assert e.value.status_code==expected
         assert 'secret' not in e.value.detail and 'ignored' not in e.value.detail
     assert len(requests)==1
+
+def test_classic_fallback_only_for_upstream_unavailability(monkeypatch):
+    seen=[]
+    def send(r):
+        seen.append(r)
+        if r.url.host=='gen.pollinations.ai':
+            assert r.headers['authorization']=='Bearer '+TEST_KEY
+            return httpx.Response(503)
+        assert r.url.host=='image.pollinations.ai' and r.url.path.startswith('/prompt/')
+        assert 'authorization' not in r.headers and 'model' not in r.url.params
+        return httpx.Response(200,headers={'content-type':'image/jpeg'},content=JPEG)
+    real=httpx.AsyncClient
+    monkeypatch.setattr(avatar.httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(send),**kw))
+    assert asyncio.run(avatar.generate_avatar('abstract',TEST_KEY))==('image/jpeg',JPEG,'classic')
+    assert len(seen)==2
+    def reject(r):
+        seen.append(r)
+        return httpx.Response(400)
+    monkeypatch.setattr(avatar.httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(reject),**kw))
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(avatar.generate_avatar('abstract',TEST_KEY))
+    assert e.value.status_code==400 and len(seen)==3
