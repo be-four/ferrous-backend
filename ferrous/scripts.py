@@ -4,8 +4,8 @@ REGISTER='''if redis.call('EXISTS',KEYS[1])==1 then return 0 end; redis.call('SE
 # Each installation has a random bearer secret; check it again atomically before writes.
 AUTH='''local raw=redis.call('GET',KEYS[1]); if not raw then return false end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return false end; return raw'''
 CONSENT='''local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return 0 end; p.consent=cjson.decode(ARGV[2]); redis.call('SET',KEYS[1],cjson.encode(p),'KEEPTTL'); if not p.consent.analytics then redis.call('DEL',KEYS[2],KEYS[3]); redis.call('ZREM',KEYS[4],ARGV[3]); redis.call('ZREM',KEYS[6],ARGV[3]); end; if not p.consent.live_listening then redis.call('DEL',KEYS[3],KEYS[7]); redis.call('ZREM',KEYS[5],ARGV[3]); end; return 1'''
-DELETE='''local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end; if cjson.decode(raw).digest~=ARGV[1] then return 0 end; redis.call('DEL',KEYS[1],KEYS[2],KEYS[3],KEYS[4],KEYS[9],KEYS[10]); for i=5,8 do redis.call('ZREM',KEYS[i],ARGV[2]) end; return 1'''
-HEARTBEAT='''local raw=redis.call('GET',KEYS[1]); if not raw then return -1 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return -1 end; if not p.consent.analytics then return -2 end; local h=cjson.decode(ARGV[2]); local old=tonumber(redis.call('GET',KEYS[2]) or '-1'); if h.sequence<=old then return 0 end; redis.call('SET',KEYS[2],h.sequence,'EX',ARGV[5]); redis.call('EXPIRE',KEYS[1],ARGV[5]); redis.call('ZADD',KEYS[6],ARGV[6],ARGV[3]); if h.state=='offline' then redis.call('ZREM',KEYS[3],ARGV[3]); else redis.call('ZADD',KEYS[3],ARGV[4],ARGV[3]); end; if h.state=='playing' then redis.call('ZADD',KEYS[7],ARGV[4],ARGV[3]) else redis.call('ZREM',KEYS[7],ARGV[3]) end; if h.state=='playing' and p.consent.live_listening and h.track then redis.call('SET',KEYS[5],ARGV[2],'EX',120); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[3]); else redis.call('DEL',KEYS[5]); redis.call('ZREM',KEYS[4],ARGV[3]); end; return 1'''
+DELETE='''local raw=redis.call('GET',KEYS[1]); if not raw then return 0 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return 0 end; if p.referral_code then redis.call('DEL',ARGV[3]..':referral-code:'..p.referral_code) end; redis.call('DEL',KEYS[1],KEYS[2],KEYS[3],KEYS[4],KEYS[9],KEYS[10]); for i=5,8 do redis.call('ZREM',KEYS[i],ARGV[2]) end; return 1'''
+HEARTBEAT='''local raw=redis.call('GET',KEYS[1]); if not raw then return -1 end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return -1 end; if not p.consent.analytics then return -2 end; local h=cjson.decode(ARGV[2]); local old=tonumber(redis.call('GET',KEYS[2]) or '-1'); if h.sequence<=old then return 0 end; redis.call('SET',KEYS[2],h.sequence,'EX',ARGV[5]); redis.call('EXPIRE',KEYS[1],ARGV[5]); if p.referral_code then redis.call('EXPIRE',ARGV[7]..':referral-code:'..p.referral_code,ARGV[5]) end; redis.call('ZADD',KEYS[6],ARGV[6],ARGV[3]); if h.state=='offline' then redis.call('ZREM',KEYS[3],ARGV[3]); else redis.call('ZADD',KEYS[3],ARGV[4],ARGV[3]); end; if h.state=='playing' then redis.call('ZADD',KEYS[7],ARGV[4],ARGV[3]) else redis.call('ZREM',KEYS[7],ARGV[3]) end; if h.state=='playing' and p.consent.live_listening and h.track then redis.call('SET',KEYS[5],ARGV[2],'EX',120); redis.call('ZADD',KEYS[4],ARGV[4],ARGV[3]); else redis.call('DEL',KEYS[5]); redis.call('ZREM',KEYS[4],ARGV[3]); end; return 1'''
 # Event IDs are held in a per-installation sorted set for a seven-day retry window.
 # Aggregate counters contain no installation identifiers. Track titles are client supplied.
 INGEST='''local raw=redis.call('GET',KEYS[1]); if not raw then return {-1,0} end; local p=cjson.decode(raw); if p.digest~=ARGV[1] then return {-1,0} end; if not p.consent.analytics then return {-2,0} end; local batch=cjson.decode(ARGV[2]); local accepted=0; local duplicates=0; local now=tonumber(ARGV[3]); local ns=ARGV[4]; redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',now-8*86400); for _,e in ipairs(batch) do
@@ -22,7 +22,7 @@ if redis.call('ZADD',KEYS[2],'NX',now,e.event_id)==1 then
   end
  end
  e.received_at=now; redis.call('LPUSH',KEYS[3],cjson.encode(e)); redis.call('LTRIM',KEYS[3],0,199)
-else duplicates=duplicates+1 end end; redis.call('EXPIRE',KEYS[2],8*86400); local hist=redis.call('LRANGE',KEYS[3],0,199); local keep=0; for _,item in ipairs(hist) do if cjson.decode(item).received_at>=now-30*86400 then keep=keep+1 else break end end; if keep==0 then redis.call('DEL',KEYS[3]) else redis.call('LTRIM',KEYS[3],0,keep-1); redis.call('EXPIRE',KEYS[3],30*86400) end; redis.call('EXPIRE',KEYS[1],ARGV[5]); redis.call('ZADD',KEYS[4],ARGV[6],ARGV[7]); return {accepted,duplicates}'''
+else duplicates=duplicates+1 end end; redis.call('EXPIRE',KEYS[2],8*86400); local hist=redis.call('LRANGE',KEYS[3],0,199); local keep=0; for _,item in ipairs(hist) do if cjson.decode(item).received_at>=now-30*86400 then keep=keep+1 else break end end; if keep==0 then redis.call('DEL',KEYS[3]) else redis.call('LTRIM',KEYS[3],0,keep-1); redis.call('EXPIRE',KEYS[3],30*86400) end; redis.call('EXPIRE',KEYS[1],ARGV[5]); if p.referral_code then redis.call('EXPIRE',ARGV[4]..':referral-code:'..p.referral_code,ARGV[5]) end; redis.call('ZADD',KEYS[4],ARGV[6],ARGV[7]); return {accepted,duplicates}'''
 OVERVIEW='''local now=tonumber(ARGV[1]); for i=1,4 do redis.call('ZREMRANGEBYSCORE',KEYS[i],'-inf',now) end; return {redis.call('ZCARD',KEYS[1]),redis.call('ZCARD',KEYS[2]),redis.call('ZCARD',KEYS[3]),redis.call('ZCARD',KEYS[4]),redis.call('GET',KEYS[5]) or '0',redis.call('HGETALL',KEYS[6])}'''
 # Named presence is a separate, expiring opt-in. Never put names in telemetry,
 # user profiles, historical events, or aggregate indexes.
@@ -122,3 +122,40 @@ end
 local encoded=cjson.encode(payload)
 redis.call('HSET',KEYS[1],ARGV[1],encoded);redis.call('LPUSH',KEYS[2],ARGV[3]);redis.call('LTRIM',KEYS[2],0,999)
 return encoded"""
+
+# Referral identity is a random code separate from bearer credentials. The
+# claimant stores only a boolean; no invitee list or persistent social graph.
+REFERRAL_GET="""local raw=redis.call('GET',KEYS[1])
+if not raw then return {-1,''} end
+local p=cjson.decode(raw)
+if p.digest~=ARGV[1] then return {-1,''} end
+local code=p.referral_code or ARGV[2]
+local key=ARGV[3]..':referral-code:'..code
+local owner=redis.call('GET',key)
+if owner and owner~=ARGV[4] then return {0,''} end
+p.referral_code=code
+redis.call('SET',KEYS[1],cjson.encode(p),'EX',ARGV[5])
+redis.call('SET',key,ARGV[4],'EX',ARGV[5])
+redis.call('ZADD',KEYS[2],ARGV[6],ARGV[4])
+return {1,cjson.encode(p)}"""
+
+REFERRAL_CLAIM="""local raw=redis.call('GET',KEYS[1])
+if not raw then return {-1,''} end
+local p=cjson.decode(raw)
+if p.digest~=ARGV[1] then return {-1,''} end
+if p.referral_claimed then return {2,raw} end
+local age=tonumber(ARGV[2])-tonumber(p.created_at)
+if age<0 or age>=604800 then return {5,raw} end
+local owner=redis.call('GET',KEYS[2])
+if not owner then return {3,raw} end
+if owner==ARGV[3] then return {4,raw} end
+local inviter_key=ARGV[4]..':user:'..owner
+local inviter_raw=redis.call('GET',inviter_key)
+if not inviter_raw then return {3,raw} end
+local inviter=cjson.decode(inviter_raw)
+if inviter.referral_code~=ARGV[5] then return {3,raw} end
+inviter.referral_contributions=(inviter.referral_contributions or 0)+1
+p.referral_claimed=true
+redis.call('SET',inviter_key,cjson.encode(inviter),'KEEPTTL')
+redis.call('SET',KEYS[1],cjson.encode(p),'KEEPTTL')
+return {1,cjson.encode(p)}"""

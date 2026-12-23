@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ferrous Cloud",
-    "version": "2.1.0"
+    "version": "2.2.0"
   },
   "paths": {
     "/": {
@@ -237,6 +237,107 @@
             "HTTPBearer": []
           }
         ]
+      }
+    },
+    "/api/v1/me/referral": {
+      "get": {
+        "summary": "Get Referral",
+        "operationId": "get_referral_api_v1_me_referral_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/me/referral/claim": {
+      "post": {
+        "summary": "Claim Referral",
+        "operationId": "claim_referral_api_v1_me_referral_claim_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReferralClaim"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/invite/{code}": {
+      "get": {
+        "summary": "Invite",
+        "operationId": "invite_invite__code__get",
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Code"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/me/history": {
@@ -1462,6 +1563,22 @@
           "enabled"
         ],
         "title": "LiveNameConsent"
+      },
+      "ReferralClaim": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Code"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "ReferralClaim"
       },
       "Register": {
         "properties": {

@@ -182,3 +182,62 @@ def test_control_v21_campaign_transform_legacy_merge(fixture):
     for k in ('artwork_scale','artwork_offset_x','artwork_offset_y','palette'):assert r.json()[k]==v[k]
     r=c.put(path,headers=h,json={**base,'title':'Reset','artwork_scale':1.0,'artwork_offset_x':0,'artwork_offset_y':0,'palette':'auto'})
     assert r.status_code==200 and r.json()['artwork_scale']==1.0 and r.json()['palette']=='auto'
+
+def test_referral_privacy_and_single_claim(fixture):
+    from concurrent.futures import ThreadPoolExecutor
+    c,db,s=fixture
+    path='/api/v1/me/referral'
+    def register():
+        r=c.post('/api/v1/installations',json={'app_version':'1.30.1','consent':{'analytics':False,'live_listening':False}})
+        assert r.status_code==201,r.text
+        return headers(r.json()['access_token']),r.json()['installation_id']
+    a,aid=register();b,bid=register();d,did=register()
+    assert c.get(path).status_code==401
+    first=c.get(path,headers=a).json();code=first['code']
+    assert first['contributions']==0 and len(code)==16
+    assert first['member_since']==c.get('/api/v1/me',headers=a).json()['created_at']
+    assert c.get(path,headers=a).json()==first
+    before=set(db.r.scan_iter(match=db.ns+':*'))
+    page=c.get('/invite/'+code)
+    assert page.status_code==200 and code in page.text and 'https://ferrous-music.vercel.app/' in page.text and 'ferrous://invite/'+code in page.text
+    assert aid not in page.text and 'Content-Security-Policy' in page.headers and 'Set-Cookie' not in page.headers
+    assert set(db.r.scan_iter(match=db.ns+':*'))==before
+    assert c.get('/invite/not-a-code').status_code==404
+    assert c.post(path+'/claim',headers=a,json={'code':code}).json()['status']=='self_invite'
+    assert c.post(path+'/claim',headers=b,json={'code':'bad'}).json()['status']=='invalid_code'
+    def claim():
+        return c.post(path+'/claim',headers=b,json={'code':code.lower()}).json()['status']
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results=list(pool.map(lambda _:claim(),range(3)))
+    assert sorted(results)==['accepted','already_claimed','already_claimed']
+    assert c.get(path,headers=a).json()['contributions']==1
+    assert c.get(path,headers=b).json()['contributions']==0
+    p=json.loads(db.r.get(db.key('user:'+bid)))
+    assert p['referral_claimed'] is True and code not in json.dumps(p)
+    assert 'referral_code' not in c.get('/api/v1/me',headers=b).json()
+    # Old installation is ineligible, regardless of app version or analytics.
+    old=json.loads(db.r.get(db.key('user:'+did)));old['created_at']=int(time.time())-7*86400
+    db.r.set(db.key('user:'+did),json.dumps(old),keepttl=True)
+    assert c.post(path+'/claim',headers=d,json={'code':code}).json()['status']=='expired'
+    assert c.delete('/api/v1/me',headers=a).status_code==204
+    assert not db.r.exists(db.key('referral-code:'+code))
+    assert c.get(path,headers=a).status_code==401
+
+def test_referral_invalid_deleted_rate_and_ttl(fixture):
+    c,db,s=fixture;path='/api/v1/me/referral'
+    def reg():
+        r=c.post('/api/v1/installations',json={'app_version':'1.30.1'})
+        assert r.status_code==201,r.text
+        return headers(r.json()['access_token']),r.json()['installation_id']
+    a,aid=reg();b,bid=reg()
+    code=c.get(path,headers=a).json()['code']
+    assert 89*86400<db.r.ttl(db.key('referral-code:'+code))<=90*86400
+    assert c.delete('/api/v1/me',headers=a).status_code==204
+    for _ in range(5):
+        assert c.post(path+'/claim',headers=b,json={'code':code}).json()['status']=='invalid_code'
+    assert c.post(path+'/claim',headers=b,json={'code':code}).status_code==429
+    assert c.post(path+'/claim',headers=b,json={'code':'X'*65}).json()=={'detail':'Invalid private request'}
+    own=c.get(path,headers=b).json()['code']
+    # User deletion removes both per-account referral state and lookup index.
+    assert c.delete('/api/v1/me',headers=b).status_code==204
+    assert not db.r.exists(db.key('user:'+bid),db.key('referral-code:'+own))

@@ -68,7 +68,7 @@ def event(**kw):return {'event_id':str(uuid.uuid4()),'occurred_at':int(time.time
 def track():return {'track_id':'spotify:1','artist_id':'artist:1','title':'Test song','artist':'Test artist'}
 
 def test_health_and_spec():
-    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==23
+    c,f=setup();assert c.get('/health/live').status_code==200;assert c.get('/health/ready').status_code==200;assert len(c.get('/openapi.json').json()['paths'])==26
     f.fail=True;assert c.get('/health/ready').status_code==503
 
 def test_no_default_analytics():

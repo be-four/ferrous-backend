@@ -137,3 +137,11 @@ snapshot retention is consistent with this short-lived data policy; physical bac
 if enabled, are subject to administrator retention and deletion controls. Revocation
 cannot retract a name previously seen by an authorized live operator. Explain this
 before consent and display anonymous data where the lease is absent/expired.
+
+## Cloud 2.2: voluntary referral contributions
+
+- Installation bearer `GET /api/v1/me/referral` returns stable 16-character random base32 `code`, integer `contributions`, server registration `member_since` (Unix seconds), and `invite_url`. Works with analytics off. Explicit referral activity renews the existing 90-day inactivity lease.
+- Installation bearer `POST /api/v1/me/referral/claim` with `{"code":"..." }` returns the same member fields, plus `status`: `accepted`, `already_claimed`, `invalid_code`, `self_invite`, or `expired`. One successful claim per installation, in less than seven days from server registration, not one's own invite. Case-insensitive code, whitespace trimmed. Bounded per-installation and global limits return HTTP 429.
+- Public `GET /invite/{code}` offers a copyable code, validated `ferrous://invite/{code}` app link and official Ferrous website. Opening the app prefills the code only; redemption requires explicit user action. No code lookup, application click tracking, cookies, pixel, or user/name query. The page's existence does not prove validity. Copy code into Profile after fresh registration.
+- No download verification, user attestation, or reinstall/re-registration fraud guarantees; contributions are voluntary, successfully redeemed anonymous installation registrations, not unique people or website downloads. Do not grant monetary rewards based on them.
+- Store only random code, aggregate count, and one-time claim boolean in the installation record, with a code-to-installation lookup inside Redis to validate claims. No inviter link in claimant record, invitee list, history, names, raw IDs in responses, or new device fingerprints. The lookup shares the 90-day inactivity lifetime and is removed on account deletion; existing aggregate totals of other accounts remain anonymous. Existing hosting access-log retention is outside application control.

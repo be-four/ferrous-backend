@@ -1,10 +1,10 @@
-import hashlib, hmac, json, logging, secrets, time
+import base64, hashlib, hmac, json, logging, re, secrets, time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
 from uuid import UUID, uuid4
 from fastapi import FastAPI, Depends, HTTPException, Request, Query, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.exceptions import RequestValidationError
@@ -12,7 +12,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import ValidationError
 from .config import Settings
 from .store import RedisStore, StoreError
-from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim
 from . import scripts as S
 from . import diagnostics, assistant
 
@@ -46,7 +46,7 @@ def create_app(settings=None,store=None):
     async def lifespan(app):
         yield
         if store is None: await app.state.store.close()
-    app=FastAPI(title='Ferrous Cloud',version='2.1.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app=FastAPI(title='Ferrous Cloud',version='2.2.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
     app.state.store=store or RedisStore(settings)
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
@@ -87,7 +87,7 @@ def create_app(settings=None,store=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name'):
+        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim'):
             # FastAPI validation normally echoes input; never echo keys or prompts.
             return JSONResponse({'detail':'Invalid private request'},422)
         return await request_validation_exception_handler(request,exc)
@@ -203,7 +203,7 @@ def create_app(settings=None,store=None):
     @app.delete(PREFIX+'/me',status_code=204)
     async def delete(u=Depends(user)):
         uid,h,_=u
-        n=await db.script(S.DELETE,['user:'+uid,'history:'+uid,'live:'+uid,'dedupe:'+uid,'active','live_index','installations','playing','seq:'+uid,'live-name:'+uid],h,uid)
+        n=await db.script(S.DELETE,['user:'+uid,'history:'+uid,'live:'+uid,'dedupe:'+uid,'active','live_index','installations','playing','seq:'+uid,'live-name:'+uid],h,uid,settings.namespace)
         if not n: raise HTTPException(401,'Installation expired')
         return Response(status_code=204)
 
@@ -236,6 +236,60 @@ def create_app(settings=None,store=None):
         await revoke_live_name(uid,h)
         return Response(status_code=204)
 
+    def referral_response(profile):
+        code=profile['referral_code']
+        return {'code':code,'contributions':int(profile.get('referral_contributions',0)),
+                'member_since':int(profile['created_at']),
+                'invite_url':'https://ferrous-backend-liard.vercel.app/invite/'+code}
+
+    async def referral_profile(uid,h):
+        for _ in range(5):
+            candidate=base64.b32encode(secrets.token_bytes(10)).decode('ascii')
+            result,raw=await db.script(S.REFERRAL_GET,['user:'+uid,'installations'],
+                h,candidate,settings.namespace,uid,TTL,clock()+TTL)
+            ensure_result(result)
+            if result==1: return obj(raw)
+        raise HTTPException(503,'Referral service temporarily unavailable')
+
+    @app.get(PREFIX+'/me/referral')
+    async def get_referral(u=Depends(user)):
+        uid,h,_=u
+        await limit('referral-get:'+uid,20)
+        return referral_response(await referral_profile(uid,h))
+
+    @app.post(PREFIX+'/me/referral/claim')
+    async def claim_referral(body:ReferralClaim,u=Depends(user)):
+        uid,h,_=u
+        await limit('referral-claim:'+uid,5)
+        await limit('referral-claim-day:'+uid,30,86400)
+        await limit('referral-claim-global',600)
+        profile=await referral_profile(uid,h)
+        code=body.code.upper()
+        if not re.fullmatch(r'[A-Z2-7]{16}',code,flags=re.ASCII):
+            return {**referral_response(profile),'status':'invalid_code'}
+        result,raw=await db.script(S.REFERRAL_CLAIM,['user:'+uid,'referral-code:'+code],
+            h,clock(),uid,settings.namespace,code)
+        ensure_result(result)
+        status={1:'accepted',2:'already_claimed',3:'invalid_code',4:'self_invite',5:'expired'}[result]
+        return {**referral_response(obj(raw)),'status':status}
+
+    @app.get('/invite/{code}',response_class=HTMLResponse)
+    async def invite(code:str):
+        # No lookup, counters, cookies, analytics, names, or external resources.
+        code=code.upper()
+        if not re.fullmatch(r'[A-Z2-7]{16}',code,flags=re.ASCII):
+            return HTMLResponse('Invalid invite code.',status_code=404)
+        return HTMLResponse(f'''<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Ferrous invitation</title>
+<style>body{{background:#18151e;color:#f5f2fc;font:18px system-ui;margin:0;padding:32px;max-width:540px;margin-inline:auto}}
+main{{padding:28px;border-radius:28px;background:#26202f;margin-top:8vh}}h1{{font-size:36px;margin:0 0 16px}}
+code{{display:block;background:#352e42;padding:20px;border-radius:14px;color:#d9c3ff;font-size:clamp(13px,4vw,24px);letter-spacing:1px;user-select:all}}
+a{{display:block;text-align:center;border-radius:999px;background:#ceb5ff;color:#211632;padding:16px;text-decoration:none;font-weight:700}}
+small{{color:#c6becf;display:block;margin-top:24px}}</style>
+<main><h1>You're invited to Ferrous.</h1><p>Download Ferrous from the official website, then open Profile and paste this invite code into the invitation field within seven days of registering. If Ferrous is already installed, open it directly below.</p>
+<code>{code}</code><p><a href="ferrous://invite/{code}">Open in Ferrous</a></p><p><a href="https://ferrous-music.vercel.app/" rel="noreferrer">Open official Ferrous website</a></p>
+<small>Redeeming is voluntary. A successful redemption counts as a contribution for the inviter. Visiting this page or downloading alone does not count.</small></main></html>''',headers={'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",'X-Robots-Tag':'noindex, nofollow'})
+
     @app.get(PREFIX+'/me/history')
     async def history(u=Depends(user),limit_rows:int=Query(50,ge=1,le=200)):
         uid,_,p=u
@@ -265,7 +319,7 @@ def create_app(settings=None,store=None):
         await limit('heartbeat:'+uid,15)
         now=clock(); data=body.model_dump(mode='json',exclude_none=True)
         data['received_at']=now
-        n=await db.script(S.HEARTBEAT,['user:'+uid,'seq:'+uid,'active','live_index','live:'+uid,'installations','playing'],h,dump(data),uid,now+120,TTL,now+TTL)
+        n=await db.script(S.HEARTBEAT,['user:'+uid,'seq:'+uid,'active','live_index','live:'+uid,'installations','playing'],h,dump(data),uid,now+120,TTL,now+TTL,settings.namespace)
         ensure_result(n)
         return {'accepted':n==1,'active_window_seconds':120,'recommended_interval_seconds':45}
 

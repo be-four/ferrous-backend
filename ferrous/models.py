@@ -57,6 +57,9 @@ class LiveNameConsent(Model):
             raise ValueError('Do not send a name when revoking sharing')
         return self
 
+class ReferralClaim(Model):
+    code: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=64)]
+
 class Register(Model):
     app_version: Version
     consent: Consent=Field(default_factory=Consent)
