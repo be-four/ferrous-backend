@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ferrous Cloud",
-    "version": "2.2.0"
+    "version": "2.3.0"
   },
   "paths": {
     "/": {
@@ -465,6 +465,57 @@
             "HTTPBearer": []
           }
         ]
+      }
+    },
+    "/api/v1/avatar/generate": {
+      "post": {
+        "summary": "Generate Avatar",
+        "operationId": "generate_avatar_api_v1_avatar_generate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AvatarPrompt"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Generated avatar image",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/bootstrap": {
@@ -1335,6 +1386,22 @@
           "api_key"
         ],
         "title": "AssistantCredential"
+      },
+      "AvatarPrompt": {
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Prompt"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "prompt"
+        ],
+        "title": "AvatarPrompt"
       },
       "Batch": {
         "properties": {

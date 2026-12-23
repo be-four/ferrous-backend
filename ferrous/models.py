@@ -57,6 +57,13 @@ class LiveNameConsent(Model):
             raise ValueError('Do not send a name when revoking sharing')
         return self
 
+class AvatarPrompt(Model):
+    prompt: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=240)]
+    @model_validator(mode="after")
+    def clean(self):
+        if any(not c.isprintable() for c in self.prompt): raise ValueError("Prompt contains unsupported characters")
+        return self
+
 class ReferralClaim(Model):
     code: Annotated[str,StringConstraints(strip_whitespace=True,min_length=1,max_length=64)]
 

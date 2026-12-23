@@ -241,3 +241,23 @@ def test_referral_invalid_deleted_rate_and_ttl(fixture):
     # User deletion removes both per-account referral state and lookup index.
     assert c.delete('/api/v1/me',headers=b).status_code==204
     assert not db.r.exists(db.key('user:'+bid),db.key('referral-code:'+own))
+
+def test_avatar_rate_and_maintenance(fixture,monkeypatch):
+    from ferrous import avatar
+    c,db,s=fixture
+    monkeypatch.setenv('POLLINATIONS_API_KEY','fixture-only-not-real-credential')
+    calls=[]
+    async def fake(prompt,key):
+        calls.append(prompt)
+        return 'image/jpeg',b'\xff\xd8\xfffixture\xff\xd9'
+    monkeypatch.setattr(avatar,'request_avatar',fake)
+    p='/api/v1/avatar/generate'
+    assert c.post(p,json={'prompt':'a'}).status_code==200
+    assert c.post(p,json={'prompt':'b'}).status_code==200
+    assert c.post(p,json={'prompt':'c'}).status_code==429
+    assert calls==['a','b']
+    assert c.put('/api/v1/admin/config',headers=headers(s.write_key),json={'features':{'avatar':False}}).status_code==200
+    assert c.post(p,json={'prompt':'d'}).status_code==503
+    assert c.put('/api/v1/admin/config',headers=headers(s.write_key),json={'features':{'avatar':True},'maintenance_enabled':True}).status_code==200
+    assert c.post(p,json={'prompt':'e'}).status_code==503
+    assert calls==['a','b']

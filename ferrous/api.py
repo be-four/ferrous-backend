@@ -12,9 +12,9 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import ValidationError
 from .config import Settings
 from .store import RedisStore, StoreError
-from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim, AvatarPrompt
 from . import scripts as S
-from . import diagnostics, assistant
+from . import diagnostics, assistant, avatar
 
 log=logging.getLogger('ferrous')
 TTL=90*86400
@@ -46,7 +46,7 @@ def create_app(settings=None,store=None):
     async def lifespan(app):
         yield
         if store is None: await app.state.store.close()
-    app=FastAPI(title='Ferrous Cloud',version='2.2.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app=FastAPI(title='Ferrous Cloud',version='2.3.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
     app.state.store=store or RedisStore(settings)
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
@@ -87,7 +87,7 @@ def create_app(settings=None,store=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim'):
+        if request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim',PREFIX+'/avatar/generate'):
             # FastAPI validation normally echoes input; never echo keys or prompts.
             return JSONResponse({'detail':'Invalid private request'},422)
         return await request_validation_exception_handler(request,exc)
@@ -100,13 +100,13 @@ def create_app(settings=None,store=None):
         n=await db.script(S.RATE,[f'rate:{bucket}:{clock()//window}'],cost,window+5)
         if int(n)>maximum: raise HTTPException(429,'Rate limit exceeded',headers={'Retry-After':str(window)})
 
-    async def public_limit(request,kind,maximum=60):
+    async def public_limit(request,kind,maximum=60,window=60):
         # Vercel overwrites this header. Outside Vercel use the direct connection IP.
         import os
         ip=request.headers.get('x-vercel-forwarded-for','').split(',')[0].strip() if os.getenv('VERCEL') else ''
         ip=ip or (request.client.host if request.client else 'unknown')
         fingerprint=hmac.new(settings.rate_secret.encode(),ip.encode(),hashlib.sha256).hexdigest()[:32]
-        await limit(f'public:{kind}:{fingerprint}',maximum)
+        await limit(f'public:{kind}:{fingerprint}',maximum,window)
 
     def credentials(auth):
         if not auth: raise HTTPException(401,'Bearer credential required',headers={'WWW-Authenticate':'Bearer'})
@@ -332,6 +332,20 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
             raise HTTPException(503,config.maintenance_title,headers={'Retry-After':'60'})
         if config.features.get(feature,True) is False:
             raise HTTPException(503,'Feature temporarily unavailable',headers={'Retry-After':'60'})
+
+    @app.post(PREFIX+'/avatar/generate',response_class=Response,
+        responses={200:{'content':{kind:{'schema':{'type':'string','format':'binary'}}
+                     for kind in ('image/jpeg','image/png','image/webp')},
+                       'description':'Generated avatar image'}})
+    async def generate_avatar(body:AvatarPrompt,request:Request):
+        key=avatar.configured_key()
+        if not key: raise HTTPException(503,'Avatar generation is not configured')
+        available(await load_config(),'avatar')
+        await public_limit(request,'avatar-minute',2)
+        await public_limit(request,'avatar-day',10,86400)
+        await limit('avatar-global-day',100,86400)
+        kind,data=await avatar.request_avatar(body.prompt,key)
+        return Response(content=data,media_type=kind)
 
     @app.get(PREFIX+'/bootstrap')
     async def bootstrap(request:Request,app_version:str=Query(pattern=r'^\d{1,5}\.\d{1,5}\.\d{1,5}$')):
