@@ -216,3 +216,11 @@ class RoomTrack(Model):
 
 class RoomQueue(Model):
     queue: list[RoomTrack]=Field(max_length=30)
+
+class RoomSync(Model):
+    track_id: ID
+    position_ms: Annotated[int,Field(strict=True,ge=0,le=86400000)]
+    playing: Annotated[bool,Field(strict=True)]
+
+class MemberVote(Model):
+    choice: Literal['playback','discovery','offline','interface','assistant']|None

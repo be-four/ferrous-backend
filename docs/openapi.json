@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Ferrous Cloud",
-    "version": "2.4.0"
+    "version": "2.5.0"
   },
   "paths": {
     "/": {
@@ -630,6 +630,98 @@
         }
       }
     },
+    "/api/v1/rooms/{code}/sync": {
+      "put": {
+        "summary": "Update Room Sync",
+        "operationId": "update_room_sync_api_v1_rooms__code__sync_put",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Code"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoomSync"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Clear Room Sync",
+        "operationId": "clear_room_sync_api_v1_rooms__code__sync_delete",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "code",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Code"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/rooms/{code}/membership": {
       "delete": {
         "summary": "Leave Room",
@@ -665,6 +757,87 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/me/member-votes": {
+      "get": {
+        "summary": "Get Member Vote",
+        "operationId": "get_member_vote_api_v1_me_member_votes_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Set Member Vote",
+        "operationId": "set_member_vote_api_v1_me_member_votes_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberVote"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/member-votes": {
+      "get": {
+        "summary": "Admin Member Votes",
+        "operationId": "admin_member_votes_api_v1_admin_member_votes_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/me/history": {
@@ -842,7 +1015,33 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/admin/avatar/status": {
+      "get": {
+        "summary": "Avatar Status",
+        "operationId": "avatar_status_api_v1_admin_avatar_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/bootstrap": {
@@ -1958,6 +2157,34 @@
         ],
         "title": "LiveNameConsent"
       },
+      "MemberVote": {
+        "properties": {
+          "choice": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "playback",
+                  "discovery",
+                  "offline",
+                  "interface",
+                  "assistant"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "choice"
+        ],
+        "title": "MemberVote"
+      },
       "MembershipGrant": {
         "properties": {
           "tier": {
@@ -2137,6 +2364,33 @@
           "queue"
         ],
         "title": "RoomQueue"
+      },
+      "RoomSync": {
+        "properties": {
+          "track_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9:_-]{1,128}$",
+            "title": "Track Id"
+          },
+          "position_ms": {
+            "type": "integer",
+            "maximum": 86400000.0,
+            "minimum": 0.0,
+            "title": "Position Ms"
+          },
+          "playing": {
+            "type": "boolean",
+            "title": "Playing"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "track_id",
+          "position_ms",
+          "playing"
+        ],
+        "title": "RoomSync"
       },
       "RoomTrack": {
         "properties": {

@@ -318,3 +318,88 @@ def test_membership_grant_auth_and_rooms(fixture):
     assert c.get(r,headers=d).status_code==404
     assert not db.r.exists(db.key('room-member:'+did))
     assert c.get(admin,headers=read).status_code==404
+
+def test_cloud_v25_room_sync_and_diamond_vote(fixture):
+    c,db,s=fixture
+    def reg():
+        r=c.post('/api/v1/installations',json={'app_version':'1.31.6'})
+        assert r.status_code==201,r.text
+        return headers(r.json()['access_token']),r.json()['installation_id']
+    a,aid=reg();b,bid=reg()
+    ap='/api/v1/me/membership'
+    code=c.get(ap,headers=a).json()['code']
+    adm='/api/v1/admin/membership/'+code
+    write,read=headers(s.write_key),headers(s.read_key)
+    assert c.put(adm,headers=write,json={'tier':5}).status_code==200
+    rr=c.post('/api/v1/rooms',headers=a,json={}).json()
+    assert rr['sync'] is None
+    r='/api/v1/rooms/'+rr['code']
+    assert c.post(r+'/join',headers=b,json={}).status_code==200
+    cue={'track_id':'spotify:one','position_ms':12345,'playing':True}
+    assert c.put(r+'/sync',headers=a,json=cue).status_code==409
+    queue={'queue':[{'track_id':'spotify:one','title':'Song','artist':'Artist'}]}
+    assert c.put(r+'/queue',headers=a,json=queue).status_code==200
+    assert c.put(r+'/sync',headers=b,json=cue).status_code==403
+    assert c.put(r+'/sync',headers=a,json={**cue,'position_ms':86400001}).status_code==422
+    assert c.put(r+'/sync',headers=a,json={**cue,'playing':'true'}).status_code==422
+    updated=c.put(r+'/sync',headers=a,json=cue)
+    assert updated.status_code==200,updated.text
+    sync=updated.json()['sync']
+    assert {k:sync[k] for k in cue}==cue and abs(sync['updated_at']-int(time.time()*1000))<3000
+    assert c.get(r,headers=b).json()['sync']==sync
+    assert c.delete(r+'/sync',headers=b).status_code==403
+    assert c.delete(r+'/sync',headers=a).json()['sync'] is None
+    assert c.put(r+'/sync',headers=a,json=cue).status_code==200
+    assert c.put(r+'/queue',headers=a,json={'queue':[]}).json()['sync'] is None
+    # Vote gates and aggregation.
+    v='/api/v1/me/member-votes';admin='/api/v1/admin/member-votes'
+    assert c.get(v,headers=b).status_code==403
+    assert c.put(v,headers=b,json={'choice':'playback'}).status_code==403
+    assert c.get(v,headers=a).json()['choice'] is None
+    assert c.put(v,headers=a,json={'choice':'not-an-option'}).status_code==422
+    for _ in range(2):
+        vote=c.put(v,headers=a,json={'choice':'playback'}).json()
+        assert vote['choice']=='playback' and vote['options'][0]['votes']==1
+    vote=c.put(v,headers=a,json={'choice':'offline'}).json()
+    assert vote['options'][0]['votes']==0 and vote['options'][2]['votes']==1
+    assert c.get(admin,headers=b).status_code==403
+    result=c.get(admin,headers=read).json()
+    assert 'choice' not in result and aid not in json.dumps(result)
+    assert result['options'][2]['votes']==1
+    assert c.put(adm,headers=write,json={'tier':4}).json()['tier']==4
+    assert c.get(admin,headers=read).json()['options'][2]['votes']==0
+    assert c.get(v,headers=a).status_code==403
+    assert c.put(adm,headers=write,json={'tier':5}).status_code==200
+    assert c.put(v,headers=a,json={'choice':'assistant'}).json()['options'][4]['votes']==1
+    assert c.delete('/api/v1/me',headers=a).status_code==204
+    assert c.get(admin,headers=read).json()['options'][4]['votes']==0
+
+def test_avatar_gold_budget_and_admin_status(fixture,monkeypatch):
+    from ferrous import avatar
+    c,db,s=fixture
+    monkeypatch.setenv('POLLINATIONS_API_KEY','fixture-only-not-real-credential')
+    called=[]
+    async def fake(prompt,key):
+        called.append(prompt)
+        return 'image/jpeg',b'\xff\xd8\xfffixture\xff\xd9'
+    monkeypatch.setattr(avatar,'request_avatar',fake)
+    a=c.post('/api/v1/installations',json={'app_version':'1.31.6'}).json()
+    h=headers(a['access_token'])
+    code=c.get('/api/v1/me/membership',headers=h).json()['code']
+    assert c.put('/api/v1/admin/membership/'+code,headers=headers(s.write_key),json={'tier':3}).status_code==200
+    p='/api/v1/avatar/generate';status='/api/v1/admin/avatar/status'
+    info=c.get(status,headers=headers(s.read_key)).json()
+    assert info['configured'] and info['gold_daily_limit']==15 and info['global_daily_limit']==100
+    assert 'fixture-only' not in json.dumps(info)
+    assert c.get(status,headers=h).status_code==403
+    # Preload the actual daily rate bucket as if 10 requests were made.
+    import hashlib,hmac
+    fingerprint=hmac.new(s.rate_secret.encode(),b'testclient',hashlib.sha256).hexdigest()[:32]
+    key=db.key('rate:public:avatar-day:'+fingerprint+':'+str(int(time.time())//86400))
+    db.r.set(key,9,ex=86400)
+    assert c.post(p,json={'prompt':'first'}).status_code==200
+    assert c.post(p,json={'prompt':'second'},headers=h).status_code==200
+    assert called==['first','second']
+    assert db.r.get(key)=='11'
+    # Shared free/gold quota; no separate additive paid pool.
+    assert int(db.r.get(db.key('rate:avatar-global-day:'+str(int(time.time())//86400))))==2

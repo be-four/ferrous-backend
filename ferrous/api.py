@@ -12,7 +12,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import ValidationError
 from .config import Settings
 from .store import RedisStore, StoreError
-from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim, AvatarPrompt, MembershipGrant, RoomCreate, RoomQueue
+from .models import Register, Consent, Batch, Heartbeat, Announcement, RemoteConfig, AssistantCredential, AssistantChat, Provider, LiveNameConsent, ReferralClaim, AvatarPrompt, MembershipGrant, RoomCreate, RoomQueue, RoomSync, MemberVote
 from . import scripts as S
 from . import diagnostics, assistant, avatar
 
@@ -46,7 +46,7 @@ def create_app(settings=None,store=None):
     async def lifespan(app):
         yield
         if store is None: await app.state.store.close()
-    app=FastAPI(title='Ferrous Cloud',version='2.4.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
+    app=FastAPI(title='Ferrous Cloud',version='2.5.0',docs_url='/docs' if settings.docs else None,redoc_url=None,openapi_url='/openapi.json' if settings.docs else None,lifespan=lifespan)
     app.state.store=store or RedisStore(settings)
     if settings.origins:
         app.add_middleware(CORSMiddleware,allow_origins=list(settings.origins),allow_methods=['GET','POST','PUT','DELETE'],allow_headers=['Authorization','Content-Type'],allow_credentials=False)
@@ -87,7 +87,7 @@ def create_app(settings=None,store=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
-        if request.url.path.startswith((PREFIX+'/admin/membership/',PREFIX+'/rooms')) or request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim',PREFIX+'/avatar/generate'):
+        if request.url.path.startswith((PREFIX+'/admin/membership/',PREFIX+'/rooms',PREFIX+'/me/member-votes')) or request.url.path in (PREFIX+'/admin/assistant/credential',PREFIX+'/assistant/chat',PREFIX+'/me/live-name',PREFIX+'/me/referral/claim',PREFIX+'/avatar/generate'):
             # FastAPI validation normally echoes input; never echo keys or prompts.
             return JSONResponse({'detail':'Invalid private request'},422)
         return await request_validation_exception_handler(request,exc)
@@ -290,14 +290,18 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
 <code>{code}</code><p><a href="ferrous://invite/{code}">Open in Ferrous</a></p><p><a href="https://ferrous-music.vercel.app/" rel="noreferrer">Open official Ferrous website</a></p>
 <small>Redeeming is voluntary. A successful redemption counts as a contribution for the inviter. Visiting this page or downloading alone does not count.</small></main></html>''',headers={'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",'X-Robots-Tag':'noindex, nofollow'})
 
-    def membership_response(p):
+    def membership_levels(p):
         age=max(0,clock()-int(p['created_at']))
         count=int(p.get('referral_contributions',0))
         earned=max(t for t,(years,referrals) in enumerate(zip((0,1,2,3,5,7),(0,1,5,10,25,50)))
                    if age>=years*31536000 or count>=referrals)
         granted=int(p.get('membership_grant',0))
-        return {'code':p['referral_code'],'earned_tier':earned,'granted_tier':granted,'tier':max(earned,granted),
-                'contributions':count,'member_since':int(p['created_at'])}
+        return earned,granted,max(earned,granted)
+
+    def membership_response(p):
+        earned,granted,effective=membership_levels(p)
+        return {'code':p['referral_code'],'earned_tier':earned,'granted_tier':granted,'tier':effective,
+                'contributions':int(p.get('referral_contributions',0)),'member_since':int(p['created_at'])}
 
     @app.get(PREFIX+'/me/membership')
     async def membership(u=Depends(user)):
@@ -314,7 +318,7 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
         code=normalized_code(code,16)
         raw=await db.script(S.MEMBERSHIP_ADMIN,['referral-code:'+code,'audit'],settings.namespace,code,
               '' if grant is None else str(grant),
-              dump({'time':clock(),'scope':'write','action':'membership.grant','target':'tier:'+str(grant)}))
+              dump({'time':clock(),'scope':'write','action':'membership.grant','target':'tier:'+str(grant)}),clock())
         if not raw: raise HTTPException(404,'Member code not found')
         return membership_response(obj(raw))
 
@@ -328,12 +332,12 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
 
     def room_response(r,uid):
         return {'code':r['code'],'title':r['title'],'host':r['host']==uid,
-                'queue':r['queue'] or [],'expires_at':r['expires_at'],'member_count':len(r['members'])}
+                'queue':r['queue'] or [],'expires_at':r['expires_at'],'member_count':len(r['members']),'sync':r.get('sync')}
 
     async def room_operation(u,mode,code,payload=''):
         uid,h,_=u
         if mode!='leave': available(await load_config(),'rooms')
-        await limit('room:'+mode+':'+uid,20 if mode=='get' else 5)
+        await limit('room:'+mode+':'+uid,20 if mode=='get' else 12 if mode in ('sync','sync-clear') else 5)
         result,raw=await db.script(S.ROOM,['user:'+uid,'room:'+code,'room-member:'+uid],
                     h,uid,mode,code,settings.namespace,clock(),payload)
         if result==-1: raise HTTPException(401,'Installation expired')
@@ -341,6 +345,7 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
         if result==-3: raise HTTPException(409,'Leave your current room first')
         if result==-4: raise HTTPException(404,'Room unavailable or membership required')
         if result==-5: raise HTTPException(409,'Room is full')
+        if result==-6: raise HTTPException(409,'Track is not in the room queue')
         if result==0: return None
         if mode=='leave': return Response(status_code=204)
         return room_response(obj(raw),uid)
@@ -365,9 +370,46 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
     async def update_room_queue(code:str,body:RoomQueue,u=Depends(user)):
         return await room_operation(u,'queue',normalized_code(code,12),dump([x.model_dump() for x in body.queue]))
 
+    @app.put(PREFIX+'/rooms/{code}/sync')
+    async def update_room_sync(code:str,body:RoomSync,u=Depends(user)):
+        return await room_operation(u,'sync',normalized_code(code,12),dump({**body.model_dump(),'updated_at':time.time_ns()//1000000}))
+
+    @app.delete(PREFIX+'/rooms/{code}/sync')
+    async def clear_room_sync(code:str,u=Depends(user)):
+        return await room_operation(u,'sync-clear',normalized_code(code,12))
+
     @app.delete(PREFIX+'/rooms/{code}/membership',status_code=204)
     async def leave_room(code:str,u=Depends(user)):
         return await room_operation(u,'leave',normalized_code(code,12))
+
+    vote_options={'playback':'Playback quality & reliability','discovery':'Personalized discovery',
+                  'offline':'Offline library','interface':'Appearance & accessibility','assistant':'Assistant & AI'}
+
+    def vote_counts(counts):
+        return [{'id':option,'label':label,'votes':int(count)} for (option,label),count in zip(vote_options.items(),counts)]
+
+    async def member_vote(u,mode,choice=None):
+        uid,h,_=u
+        if mode!='set' or choice is not None: available(await load_config(),'member_votes')
+        await limit('member-vote:'+uid,10)
+        result,current,counts=await db.script(S.MEMBER_VOTE,['user:'+uid,'installations'],h,clock(),
+                   settings.namespace,uid,mode,choice or '',dump(list(vote_options)))
+        if result==-1: raise HTTPException(401,'Installation expired')
+        if result==-2: raise HTTPException(403,'Diamond membership required')
+        return {'choice':current or None,'options':vote_counts(counts)}
+
+    @app.get(PREFIX+'/me/member-votes')
+    async def get_member_vote(u=Depends(user)):
+        return await member_vote(u,'get')
+
+    @app.put(PREFIX+'/me/member-votes')
+    async def set_member_vote(body:MemberVote,u=Depends(user)):
+        return await member_vote(u,'set',body.choice)
+
+    @app.get(PREFIX+'/admin/member-votes',dependencies=[Depends(read)])
+    async def admin_member_votes():
+        counts=await db.script(S.MEMBER_VOTE_COUNTS,['member-vote:'+x for x in vote_options],clock())
+        return {'options':vote_counts(counts)}
 
     @app.get(PREFIX+'/me/history')
     async def history(u=Depends(user),limit_rows:int=Query(50,ge=1,le=200)):
@@ -416,15 +458,26 @@ small{{color:#c6becf;display:block;margin-top:24px}}</style>
         responses={200:{'content':{kind:{'schema':{'type':'string','format':'binary'}}
                      for kind in ('image/jpeg','image/png','image/webp')},
                        'description':'Generated avatar image'}})
-    async def generate_avatar(body:AvatarPrompt,request:Request):
+    async def generate_avatar(body:AvatarPrompt,request:Request,auth:HTTPAuthorizationCredentials|None=Depends(bearer)):
         key=avatar.configured_key()
         if not key: raise HTTPException(503,'Avatar generation is not configured')
         available(await load_config(),'avatar')
         await public_limit(request,'avatar-minute',2)
-        await public_limit(request,'avatar-day',10,86400)
+        daily=10
+        if request.headers.get('authorization') is not None:
+            _,_,profile=await user(auth)
+            if membership_levels(profile)[2]>=3: daily=15
+        await public_limit(request,'avatar-day',daily,86400)
         await limit('avatar-global-day',100,86400)
         kind,data,provider=await avatar.generate_avatar(body.prompt,key,lambda: limit('avatar-classic-global',1,60))
         return Response(content=data,media_type=kind,headers={'X-Ferrous-Avatar-Provider':provider})
+
+    @app.get(PREFIX+'/admin/avatar/status',dependencies=[Depends(read)])
+    async def avatar_status():
+        config=await load_config()
+        return {'configured':bool(avatar.configured_key()),'enabled':config.features.get('avatar',True),
+                'maintenance':config.maintenance_enabled,'global_daily_limit':100,
+                'normal_daily_limit':10,'gold_daily_limit':15,'classic_fallback':True}
 
     @app.get(PREFIX+'/bootstrap')
     async def bootstrap(request:Request,app_version:str=Query(pattern=r'^\d{1,5}\.\d{1,5}\.\d{1,5}$')):
